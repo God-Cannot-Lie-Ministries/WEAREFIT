@@ -432,6 +432,7 @@ function ensureFinancialInventory(account) {
   account.financialInventory.studentLoans ||= [];
   account.financialInventory.mortgage ||= {};
   account.financialInventory.housingPaymentType ||= "mortgage";
+  normalizeMortgageDates(account.financialInventory.mortgage);
   account.financialInventory.recurringBills = removePartialNameDuplicates(account.financialInventory.recurringBills, "name");
   account.financialInventory.creditCards = removePartialNameDuplicates(account.financialInventory.creditCards, "account");
   account.financialInventory.debts = removePartialNameDuplicates(account.financialInventory.debts, "account");
@@ -791,7 +792,9 @@ function normalizeStateModels(state) {
           row.dueDate = saved?.dueDate || "";
         }
       }
-      form.data.mortgage.nextDueDate = owner.financialInventory.mortgage.nextDueDate || "";
+    }
+    if (owner && form.status !== "approved") {
+      syncMortgageWorksheetDates(form, owner.financialInventory.mortgage);
     }
     if (
       form.status === "draft" &&
@@ -981,11 +984,56 @@ function recordPeriodPayment(bill, dueDate, amount, sourceId, total = bill.amoun
   }
 }
 
+// Keep the saved installment month; the mortgage is due on the first and
+// must be paid by the fifteenth. Never infer a missing installment month.
+function mortgageCycleDates(savedDate) {
+  const match = /^(\d{4})-(0[1-9]|1[0-2])-\d{2}$/.exec(String(savedDate || ""));
+  const month = match ? `${match[1]}-${match[2]}` : "";
+  return { nextDueDate: month ? `${month}-01` : "", mustPayBy: month ? `${month}-15` : "" };
+}
+
+function normalizeMortgageDates(mortgage) {
+  const previous = mortgage.nextDueDate || "";
+  const dates = mortgageCycleDates(previous);
+  if (previous && dates.nextDueDate && previous !== dates.nextDueDate) {
+    // Retain payments already recorded against the same saved installment.
+    for (const payment of mortgage.paymentHistory || []) {
+      if (payment.dueDate === previous) payment.dueDate = dates.nextDueDate;
+    }
+    if (mortgage.paidDueDate === previous) mortgage.paidDueDate = dates.nextDueDate;
+  }
+  mortgage.dueDay = "1";
+  Object.assign(mortgage, dates);
+  return mortgage;
+}
+
+function syncMortgageWorksheetDates(form, savedMortgage) {
+  if (form.status === "approved") return false;
+  const mortgage = form.data.mortgage;
+  const dates = mortgageCycleDates(savedMortgage.nextDueDate);
+  const changed = mortgage.nextDueDate !== dates.nextDueDate || mortgage.mustPayBy !== dates.mustPayBy;
+  Object.assign(mortgage, dates);
+  return changed;
+}
+
+function recordMortgagePayment(mortgage, dueDate, amount, sourceId, total) {
+  normalizeMortgageDates(mortgage);
+  if (!dueDate || dueDate !== mortgage.nextDueDate || currencyValue(amount) <= 0) return;
+  recordPeriodPayment(mortgage, dueDate, amount, sourceId, total);
+  // The optional fixed-amount setting must not control the monthly due dates.
+  if (mortgage.nextDueDate === dueDate && currencyValue(total) > 0 &&
+      paymentPeriodSummary(mortgage, dueDate, total).remaining === 0) {
+    mortgage.nextDueDate = nextPaymentPeriod(dueDate, "1");
+  }
+  normalizeMortgageDates(mortgage);
+}
+
 function mortgageWorksheetPayment(mortgage) {
-  const dueDate = recurringBillNextDueDate(mortgage);
+  const dates = mortgageCycleDates(mortgage.nextDueDate);
+  const dueDate = dates.nextDueDate;
   const amount = fixedPaymentSchedule(mortgage) ? mortgage.monthlyAmount : mortgage.paymentAmount;
   const summary = paymentPeriodSummary(mortgage, dueDate, amount);
-  return { nextDueDate: dueDate, paymentAmount: String(summary.remaining), periodAmount: String(summary.total), paidBefore: String(summary.paid) };
+  return { ...dates, paymentAmount: String(summary.remaining), periodAmount: String(summary.total), paidBefore: String(summary.paid) };
 }
 
 function billPaymentProgress(row) {
@@ -1258,7 +1306,6 @@ function blankForm(owner, carryForward = owner.carryForward || {}, assignedPerso
         interestRate: mortgageSource.interestRate || "",
         currentBalance: mortgageSource.currentBalance || "",
         ...mortgageWorksheetPayment(mortgageSource),
-        mustPayBy: carryForward.mortgage?.mustPayBy || "",
         remainingBefore: carryForward.mortgage?.remainingBefore || "",
         contribution: "",
         memberSuggestion: "",
@@ -4351,8 +4398,9 @@ function mortgageProfileSection(account) {
           ${moneyField("Monthly mortgage payment", "financialInventory.mortgage.paymentAmount", mortgage.paymentAmount, false)}
           ${dateField("Next mortgage due date", "financialInventory.mortgage.nextDueDate", mortgage.nextDueDate, false)}
         </div>
-        <label class="schedule-toggle"><input type="checkbox" data-mortgage-schedule ${mortgage.scheduleEnabled ? "checked" : ""}><span>Fixed monthly payment and due day</span></label>
-        ${mortgage.scheduleEnabled ? `<div class="profile-inventory-grid"><div class="field"><label>Fixed monthly due day</label><select class="input" data-profile-path="financialInventory.mortgage.dueDay">${dueDayOptions(mortgage.dueDay)}</select></div>${moneyField("Fixed monthly amount", "financialInventory.mortgage.monthlyAmount", mortgage.monthlyAmount || mortgage.paymentAmount, false)}</div>` : ""}
+        <p class="quiet-message">Mortgage installments are due on the 1st and must be paid by the 15th of the saved month.</p>
+        <label class="schedule-toggle"><input type="checkbox" data-mortgage-schedule ${mortgage.scheduleEnabled ? "checked" : ""}><span>Fixed monthly payment amount</span></label>
+        ${mortgage.scheduleEnabled ? `<div class="profile-inventory-grid">${moneyField("Fixed monthly amount", "financialInventory.mortgage.monthlyAmount", mortgage.monthlyAmount || mortgage.paymentAmount, false)}</div>` : ""}
         <div class="savings-progress-block"><div class="savings-progress-copy"><strong>${money(Math.max(0, total - current))} paid</strong><span>${money(current)} remaining</span></div>${progressBar(progress, `${Math.round(progress)}% paid`)}</div>
         </div>
       </div>
@@ -5407,6 +5455,8 @@ function renderEditor() {
     saveState();
   }
 
+  const savedMortgage = appState.accounts[form.ownerEmail]?.financialInventory?.mortgage;
+  if (savedMortgage && syncMortgageWorksheetDates(form, savedMortgage)) saveState();
   const calc = calculate(form);
   const actions = account.role === "coach"
     ? `${isCoachReview ? `<button class="btn btn-gold" type="button" data-approve-form="${form.id}">Complete session & approve</button>` : ""}
@@ -5548,8 +5598,8 @@ function mortgagePanel(form, calc, readOnly, isCoachReview) {
         ${percentField("Mortgage interest rate", "mortgage.interestRate", mortgage.interestRate, readOnly)}
         ${moneyField("Current mortgage balance", "mortgage.currentBalance", mortgage.currentBalance, readOnly)}
         ${moneyField("Payment amount", "mortgage.paymentAmount", mortgage.paymentAmount, readOnly)}
-        ${dateField("Next due date", "mortgage.nextDueDate", mortgage.nextDueDate, readOnly)}
-        ${dateField("Must pay by", "mortgage.mustPayBy", mortgage.mustPayBy, readOnly)}
+        ${dateField("Next due date", "mortgage.nextDueDate", mortgage.nextDueDate, true)}
+        ${dateField("Must pay by", "mortgage.mustPayBy", mortgage.mustPayBy, true)}
         ${moneyField("This check's contribution", "mortgage.contribution", mortgage.contribution, readOnly)}
         ${isCoachReview ? "" : memberSuggestionField("mortgage", mortgage, canSuggest)}
         ${coachPlanField("mortgage", mortgage, isCoachReview)}
@@ -7096,7 +7146,7 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
   member.financialInventory.studentLoans = preserveSavedDates(member.carryForward.studentLoans || [], member.financialInventory.studentLoans);
   const savedMortgage = member.financialInventory.mortgage;
   if (form.data.housingPaymentType === "mortgage") {
-    recordPeriodPayment(savedMortgage, savedMortgage.nextDueDate, calc.mortgageContribution,
+    recordMortgagePayment(savedMortgage, form.data.mortgage.nextDueDate, calc.mortgageContribution,
       `${form.id}:mortgage`, form.data.mortgage.periodAmount ?? savedMortgage.paymentAmount);
     savedMortgage.currentBalance = member.carryForward.mortgage.currentBalance;
     member.carryForward.mortgage = clone(savedMortgage);
@@ -8855,7 +8905,7 @@ document.addEventListener("change", async (event) => {
     mortgage.scheduleEnabled = event.target.checked;
     if (mortgage.scheduleEnabled) {
       mortgage.monthlyAmount ||= mortgage.paymentAmount;
-      mortgage.dueDay ||= mortgage.nextDueDate ? String(Number(mortgage.nextDueDate.slice(-2))) : "";
+      mortgage.dueDay = "1";
     }
     saveFinancialProfileMutation(account);
     renderProfile();
@@ -8904,6 +8954,10 @@ document.addEventListener("change", async (event) => {
     if (!validateControlledInput(profileInput)) return;
     const account = currentAccount();
     setAtPath(account, profileInput.dataset.profilePath, currencyInputStorageValue(profileInput));
+    if (profileInput.dataset.profilePath === "financialInventory.mortgage.nextDueDate") {
+      normalizeMortgageDates(account.financialInventory.mortgage);
+      profileInput.value = account.financialInventory.mortgage.nextDueDate;
+    }
     const recurringMatch = profileInput.dataset.profilePath.match(/^financialInventory\.recurringBills\.(\d+)\.(\w+)$/);
     if (recurringMatch) {
       const [, indexValue, field] = recurringMatch;
