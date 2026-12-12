@@ -395,6 +395,8 @@ function ensureFinancialInventory(account) {
     mortgage: {},
   };
   account.financialInventory.recurringBills ||= [];
+  account.financialInventory.deletedRecurringBills ||= [];
+  account.financialInventory.recurringBills = account.financialInventory.recurringBills.filter((bill) => !deletedRecurringBillId(account, bill));
   account.financialInventory.creditCards ||= [];
   account.financialInventory.debts ||= [];
   account.financialInventory.studentLoans ||= [];
@@ -589,6 +591,53 @@ function recurringBillKey(bill = {}) {
   ].join("|");
 }
 
+// Explicit deletions survive history recovery.
+function deletedRecurringBillId(account, bill) {
+  const id = bill.profileBillId || bill.id;
+  return Boolean(id && (account.financialInventory?.deletedRecurringBills || []).some((entry) => entry.id === id));
+}
+function deletedRecurringBill(account, bill, category = bill.category || "other", allowActive = false) {
+  if (deletedRecurringBillId(account, bill)) return true;
+  if (!bill.name) return false;
+  const key = recurringBillKey({ ...bill, category });
+  if (!(account.financialInventory?.deletedRecurringBills || []).some((entry) => entry.key === key)) return false;
+  // A deliberate new profile entry may use the same name with a new ID.
+  return !allowActive || !(account.financialInventory.recurringBills || []).some((active) =>
+    !deletedRecurringBillId(account, active) &&
+    (bill.profileBillId ? active.id === bill.profileBillId : recurringBillKey(active) === key));
+}
+function removeDeletedRecurringBillsFromDrafts(state, account) {
+  Object.values(state.forms || {}).filter((form) => form.ownerEmail === account.email && form.status === "draft").forEach((form) => {
+    billGroups.forEach(([category]) => {
+      const rows = form.data?.bills?.[category];
+      if (!rows) return;
+      const remaining = rows.filter((bill) => !deletedRecurringBill(account, bill, category, true));
+      if (remaining.length === rows.length) return;
+      while (remaining.length < 3) remaining.push(blankBill());
+      form.data.bills[category] = remaining;
+      form.updatedAt = new Date().toISOString();
+    });
+  });
+}
+function deleteRecurringProfileBill(state, account, index) {
+  const inventory = account.financialInventory;
+  const bill = inventory.recurringBills[index];
+  if (!bill) return false;
+  inventory.deletedRecurringBills ||= [];
+  if (bill.name || bill.id) {
+    const key = bill.name ? recurringBillKey(bill) : "";
+    if (!inventory.deletedRecurringBills.some((entry) => entry.id === bill.id)) {
+      inventory.deletedRecurringBills.push({ id: bill.id, key, deletedAt: new Date().toISOString() });
+    }
+  }
+  inventory.recurringBills.splice(index, 1);
+  Object.entries(account.carryForward?.bills || {}).forEach(([category, rows]) => {
+    account.carryForward.bills[category] = (rows || []).filter((row) => !deletedRecurringBill(account, row, category, true));
+  });
+  removeDeletedRecurringBillsFromDrafts(state, account);
+  return true;
+}
+
 function normalizeRestoredRecurringBill(bill = {}, category = bill.category || "other") {
   const nextDueDate = bill.nextDueDate || bill.dueDate || "";
   const dueDay = bill.dueDay || (bill.dueDate ? String(Number(bill.dueDate.slice(-2))) : "");
@@ -670,7 +719,7 @@ function recurringBillCandidatesFromState(state, account) {
   const candidates = [];
   Object.entries(account.carryForward?.bills || {}).forEach(([category, bills]) => {
     (bills || []).forEach((bill) => {
-      if (bill?.name) candidates.push(normalizeRestoredRecurringBill(bill, category));
+      if (bill?.name && !deletedRecurringBill(account, bill, category)) candidates.push(normalizeRestoredRecurringBill(bill, category));
     });
   });
   Object.values(state.forms || {})
@@ -678,7 +727,7 @@ function recurringBillCandidatesFromState(state, account) {
     .forEach((form) => {
       billGroups.forEach(([category]) => {
         (form.data?.bills?.[category] || []).forEach((bill) => {
-          if (!bill?.name) return;
+          if (!bill?.name || deletedRecurringBill(account, bill, category)) return;
           candidates.push(
             normalizeRestoredRecurringBill(
               {
@@ -704,6 +753,7 @@ function restoreRecurringBillsFromHistory(state, account) {
     recurringBillCandidatesFromState(state, account),
   );
   account.financialInventory.recurringBills = restored;
+  removeDeletedRecurringBillsFromDrafts(state, account);
 }
 
 function normalizeStateModels(state) {
@@ -1163,6 +1213,7 @@ function syncWorksheetAccountsWithProfile(existingRows = [], profileRows = [], b
 
 function syncDraftFormsWithFinancialProfile(account) {
   ensureFinancialInventory(account);
+  removeDeletedRecurringBillsFromDrafts(appState, account);
   const savingsTotal = profileSavingsTotal(account);
   Object.values(appState.forms)
     .filter((form) => form.ownerEmail === account.email && form.status === "draft")
@@ -1375,7 +1426,7 @@ function loadState() {
           account.financialInventory.recurringBills = Object.entries(
             account.carryForward.bills,
           ).flatMap(([category, bills]) =>
-            bills.map((bill) => ({
+            bills.filter((bill) => !deletedRecurringBill(account, bill, category)).map((bill) => ({
               ...blankRecurringBill(category),
               ...clone(bill),
               category,
@@ -6983,7 +7034,7 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
       billGroups.map(([key]) => [
         key,
         form.data.bills[key]
-          .filter((bill) => !shouldPayThisCheck(bill))
+          .filter((bill) => !shouldPayThisCheck(bill) && !deletedRecurringBill(member, bill, key, true))
           .map((bill) => clone(bill)),
       ]),
     ),
@@ -7034,7 +7085,7 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
   applySavingsRollovers(member, form);
   const worksheetRecurringBills = billGroups.flatMap(([key]) =>
     form.data.bills[key]
-      .filter((bill) => bill.name)
+      .filter((bill) => bill.name && !deletedRecurringBill(member, bill, key, true))
       .map((bill) => {
         const previousBill = existingRecurringBills.find(
           (item) =>
@@ -7986,9 +8037,24 @@ document.addEventListener("click", async (event) => {
   if (removeProfileItem) {
     const account = currentAccount();
     const [type, index] = removeProfileItem.dataset.removeProfileItem.split(".");
-    account.financialInventory[type].splice(Number(index), 1);
-    saveFinancialProfileMutation(account);
-    renderProfile();
+    if (!account || !account.financialInventory?.[type]?.[Number(index)]) return;
+    if (type === "recurringBills") {
+      commitFinancialProfileInputs(account);
+      if (!deleteRecurringProfileBill(appState, account, Number(index))) return;
+      removeProfileItem.disabled = true;
+      saveFinancialProfileMutation(account);
+      renderProfile();
+      try {
+        await productionBackend.saveNow?.(appState);
+        showToast("Recurring bill permanently removed from your financial profile.");
+      } catch (error) {
+        showToast(error.message || "Bill removal could not be saved. Use Save to retry.");
+      }
+    } else {
+      account.financialInventory[type].splice(Number(index), 1);
+      saveFinancialProfileMutation(account);
+      renderProfile();
+    }
     return;
   }
 
