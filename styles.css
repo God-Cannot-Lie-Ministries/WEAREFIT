@@ -12752,3 +12752,51 @@ html[data-theme="dark"] .badge { color: #f4f7fc !important; }
   .worksheet-content > .worksheet-jump-nav,
   .main:has(.worksheet-content) > .community-footer { display: none !important; }
 }
+
+/* Locked worksheet dates must remain readable, including native Safari date segments. */
+@media screen {
+  .worksheet-content input[type="date"]:disabled {
+    color: var(--ink) !important;
+    -webkit-text-fill-color: var(--ink) !important;
+    opacity: 1 !important;
+    font-weight: 650;
+  }
+  .worksheet-content input[type="date"]:disabled::-webkit-datetime-edit {
+    color: var(--ink) !important;
+    -webkit-text-fill-color: var(--ink) !important;
+    opacity: 1 !important;
+  }
+  .worksheet-content input[type="date"]:disabled::-webkit-datetime-edit-fields-wrapper {
+    color: var(--ink) !important;
+    -webkit-text-fill-color: var(--ink) !important;
+    opacity: 1 !important;
+  }
+  .worksheet-content input[type="date"]:disabled::-webkit-date-and-time-value {
+    color: var(--ink) !important;
+    -webkit-text-fill-color: var(--ink) !important;
+    opacity: 1 !important;
+  }
+  .worksheet-content input[type="date"]:disabled::-webkit-datetime-edit-month-field {
+    color: var(--ink) !important;
+    -webkit-text-fill-color: var(--ink) !important;
+    opacity: 1 !important;
+  }
+  .worksheet-content input[type="date"]:disabled::-webkit-datetime-edit-day-field {
+    color: var(--ink) !important;
+    -webkit-text-fill-color: var(--ink) !important;
+    opacity: 1 !important;
+  }
+  .worksheet-content input[type="date"]:disabled::-webkit-datetime-edit-year-field {
+    color: var(--ink) !important;
+    -webkit-text-fill-color: var(--ink) !important;
+    opacity: 1 !important;
+  }
+  .worksheet-content input[type="date"]:disabled::-webkit-datetime-edit-text {
+    color: var(--ink) !important;
+    -webkit-text-fill-color: var(--ink) !important;
+    opacity: 1 !important;
+  }
+  html[data-theme="dark"] .worksheet-content input[type="date"]:disabled {
+    color-scheme: dark;
+  }
+}
