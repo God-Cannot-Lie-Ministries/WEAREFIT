@@ -3151,7 +3151,7 @@ function renderUpcomingBills() {
       </section>
       <section class="panel upcoming-bills-panel">
         <div class="panel-heading">
-          <div><h3>Due within a month</h3><p>Includes recurring bills, cards, debts, student loans, and mortgage when selected.</p></div>
+          <div><h3>Due within a month</h3><p>Includes bills, cards, debts, student loans, and mortgage when selected.</p></div>
           <span class="badge green">${money(total)} total</span>
         </div>
         <div class="upcoming-bill-list">
@@ -3373,7 +3373,7 @@ function financialProfileSections(account, includePaystubs) {
       <a href="#profile-savings">Savings & investments</a>
       ${includePaystubs ? `<a href="#profile-paystubs">Paystubs</a>` : ""}
       <a href="#profile-housing">Housing</a>
-      <a href="#profile-bills">Recurring bills</a>
+      <a href="#profile-bills">Bills</a>
       <a href="#profile-cards">Cards</a>
       <a href="#profile-debts">Debts</a>
       <a href="#profile-student-loans">Student loans</a>
@@ -3382,10 +3382,10 @@ function financialProfileSections(account, includePaystubs) {
     ${includePaystubs ? paystubVault(account, false) : ""}
     ${mortgageProfileSection(account)}
     <section class="panel profile-inventory" id="profile-bills">
-      <div class="panel-heading"><div><h3>Recurring bills</h3><p>Save recurring bills and optional monthly schedule details.</p></div><button class="btn btn-secondary btn-small" type="button" data-add-profile-item="recurringBills"><span aria-hidden="true">＋</span> Add recurring bill</button></div>
+      <div class="panel-heading"><div><h3>Bills</h3><p>Save bills and optional monthly schedule details.</p></div><button class="btn btn-secondary btn-small" type="button" data-add-profile-item="recurringBills"><span aria-hidden="true">＋</span> Add bill</button></div>
       ${billScanPanel(account)}
       <div class="profile-inventory-list">
-        ${account.financialInventory.recurringBills.length ? account.financialInventory.recurringBills.map((bill, index) => recurringBillProfileCard(bill, index)).join("") : emptyInline("No recurring bills", "Add recurring bills to organize your private financial profile.")}
+        ${account.financialInventory.recurringBills.length ? account.financialInventory.recurringBills.map((bill, index) => recurringBillProfileCard(bill, index)).join("") : emptyInline("No bills saved", "Add bills to organize your private financial profile.")}
       </div>
     </section>
     <section class="panel profile-inventory" id="profile-cards">
@@ -3800,7 +3800,7 @@ function recurringBillProfileCard(bill, index) {
             </div>`
           : ""
       }
-      <button class="icon-btn danger profile-remove" type="button" aria-label="Remove recurring bill" title="Remove recurring bill" data-remove-profile-item="recurringBills.${index}">×</button>
+      <button class="icon-btn danger profile-remove" type="button" aria-label="Remove bill" title="Remove bill" data-remove-profile-item="recurringBills.${index}">×</button>
     </article>
   `.replaceAll("data-path=", "data-profile-path=");
 }
@@ -6586,7 +6586,7 @@ function showBillSelectorModal(form, category, rowIndex) {
                   <span><strong>${escapeHtml(bill.name)}</strong><small>${escapeHtml(categoryLabel[bill.category] || "Other Bills")} · ${recurringBillNextDueDate(bill) ? `${dateLabel(recurringBillNextDueDate(bill))} · ${money(bill.amount)}` : "No due date saved"}</small></span>
                   <i aria-hidden="true">→</i>
                 </button>`).join("")
-              : emptyInline("No saved bills yet", "Add recurring bills in your financial profile, or type a bill name directly.")
+              : emptyInline("No saved bills yet", "Add bills in your financial profile, or type a bill name directly.")
           }
         </div>
       </div>
