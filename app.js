@@ -935,10 +935,11 @@ function nextPaymentPeriod(dueDate, dueDay) {
 
 function paymentPeriodSummary(bill, dueDate, amount = bill.amount) {
   const total = Math.max(0, currencyValue(amount));
-  const paid = bill.paidDueDate === dueDate && dueDate ? total : Math.min(total, currencyValue(
-    (bill.paymentHistory || []).filter((payment) => payment.dueDate === dueDate)
-      .reduce((sum, payment) => sum + Math.max(0, currencyValue(payment.amount)), 0),
-  ));
+  const recorded = (bill.paymentHistory || []).filter((payment) => payment.dueDate === dueDate)
+    .reduce((sum, payment) => sum + Math.max(0, currencyValue(payment.amount)), 0);
+  const adjustment = Number(bill.priorPaidAdjustments?.[dueDate]) || 0;
+  const paid = bill.paidDueDate === dueDate && dueDate ? total :
+    Math.min(total, Math.max(0, currencyValue(recorded + adjustment)));
   return { total, paid, remaining: currencyValue(Math.max(0, total - paid)) };
 }
 
@@ -1012,8 +1013,12 @@ function syncMortgageWorksheetDates(form, savedMortgage) {
   const mortgage = form.data.mortgage;
   const dates = mortgageCycleDates(savedMortgage.nextDueDate);
   const changed = mortgage.nextDueDate !== dates.nextDueDate || mortgage.mustPayBy !== dates.mustPayBy;
-  Object.assign(mortgage, dates);
-  return changed;
+  const payment = mortgageWorksheetPayment(savedMortgage, mortgage);
+  const paymentChanged = changed || Boolean(mortgage.priorPaidOverride) ||
+    currencyValue(mortgage.paidBefore) !== currencyValue(payment.paidBefore);
+  const before = portalContentSignature(mortgage);
+  Object.assign(mortgage, paymentChanged ? payment : dates);
+  return before !== portalContentSignature(mortgage);
 }
 
 function recordMortgagePayment(mortgage, dueDate, amount, sourceId, total) {
@@ -1028,12 +1033,56 @@ function recordMortgagePayment(mortgage, dueDate, amount, sourceId, total) {
   normalizeMortgageDates(mortgage);
 }
 
-function mortgageWorksheetPayment(mortgage) {
+function mortgageWorksheetPayment(mortgage, worksheet = {}) {
   const dates = mortgageCycleDates(mortgage.nextDueDate);
   const dueDate = dates.nextDueDate;
   const amount = fixedPaymentSchedule(mortgage) ? mortgage.monthlyAmount : mortgage.paymentAmount;
   const summary = paymentPeriodSummary(mortgage, dueDate, amount);
-  return { ...dates, paymentAmount: String(summary.remaining), periodAmount: String(summary.total), paidBefore: String(summary.paid) };
+  const override = dueDate && worksheet.priorPaidOverride?.dueDate === dueDate ? worksheet.priorPaidOverride : null;
+  const paid = override ? Math.min(summary.total, Math.max(0, currencyValue(override.amount))) : summary.paid;
+  return { ...dates, paymentAmount: String(currencyValue(summary.total - paid)), periodAmount: String(summary.total), paidBefore: String(paid), priorPaidOverride: override };
+}
+
+// A draft records the edited total, not an extra payment. Commit the difference
+// only when the worksheet is finalized, without changing historic payment rows.
+function editMortgagePreviouslyPaid(form, saved, value) {
+  if (!form || form.status === "approved" || !saved?.nextDueDate) return false;
+  const row = form.data.mortgage;
+  if (row.nextDueDate !== saved.nextDueDate) return false;
+  const current = mortgageWorksheetPayment(saved);
+  const paid = Math.min(currencyValue(current.periodAmount), Math.max(0, currencyValue(value)));
+  row.priorPaidOverride = paid === currencyValue(current.paidBefore) ? null :
+    { dueDate: row.nextDueDate, amount: String(paid), recordedPaid: current.paidBefore };
+  Object.assign(row, mortgageWorksheetPayment(saved, row));
+  return true;
+}
+
+function mortgageFinalizationPlan(row, saved, contribution) {
+  const current = mortgageWorksheetPayment(saved);
+  const total = currencyValue(current.periodAmount);
+  const recorded = currencyValue(current.paidBefore);
+  const override = row.priorPaidOverride;
+  const paid = override ? currencyValue(override.amount) : recorded;
+  if ((override || contribution > 0) && (!current.nextDueDate || row.nextDueDate !== current.nextDueDate)) {
+    return { error: "Use the current saved mortgage due date before finalizing." };
+  }
+  if (override && (override.dueDate !== current.nextDueDate ||
+      currencyValue(override.recordedPaid) !== recorded)) {
+    return { error: "Mortgage payments changed since this edit. Re-enter Previously paid this period before finalizing." };
+  }
+  if (paid < 0 || paid > total || contribution > currencyValue(total - paid)) {
+    return { error: "The mortgage payment exceeds the unpaid amount for this period. Update the worksheet before finalizing." };
+  }
+  return { total, paid, recorded };
+}
+
+function applyMortgagePriorPaidCorrection(saved, dueDate, plan) {
+  if (!dueDate || dueDate !== saved.nextDueDate || plan.paid === plan.recorded) return;
+  const raw = (saved.paymentHistory || []).filter((payment) => payment.dueDate === dueDate)
+    .reduce((sum, payment) => sum + Math.max(0, currencyValue(payment.amount)), 0);
+  saved.priorPaidAdjustments ||= {};
+  saved.priorPaidAdjustments[dueDate] = String(currencyValue(plan.paid - raw));
+  if (saved.paidDueDate === dueDate && plan.paid < plan.total) saved.paidDueDate = "";
 }
 
 function billPaymentProgress(row) {
@@ -1247,7 +1296,7 @@ function syncDraftFormsWithFinancialProfile(account) {
         totalAmount: account.financialInventory.mortgage.totalAmount || form.data.mortgage.totalAmount || "",
         interestRate: account.financialInventory.mortgage.interestRate || form.data.mortgage.interestRate || "",
         currentBalance: account.financialInventory.mortgage.currentBalance || form.data.mortgage.currentBalance || "",
-        ...mortgageWorksheetPayment(account.financialInventory.mortgage),
+        ...mortgageWorksheetPayment(account.financialInventory.mortgage, form.data.mortgage),
       };
       form.data.housingPaymentType = account.financialInventory.housingPaymentType || "mortgage";
       form.generatedFromProfile = true;
@@ -5597,13 +5646,13 @@ function mortgagePanel(form, calc, readOnly, isCoachReview) {
         ${moneyField("Total mortgage amount", "mortgage.totalAmount", mortgage.totalAmount, readOnly)}
         ${percentField("Mortgage interest rate", "mortgage.interestRate", mortgage.interestRate, readOnly)}
         ${moneyField("Current mortgage balance", "mortgage.currentBalance", mortgage.currentBalance, readOnly)}
-        ${moneyField("Payment amount", "mortgage.paymentAmount", mortgage.paymentAmount, readOnly)}
+        ${moneyField("Payment remaining before this check", "mortgage.paymentAmount", mortgage.paymentAmount, readOnly)}
         ${dateField("Next due date", "mortgage.nextDueDate", mortgage.nextDueDate, true)}
         ${dateField("Must pay by", "mortgage.mustPayBy", mortgage.mustPayBy, true)}
         ${moneyField("This check's contribution", "mortgage.contribution", mortgage.contribution, readOnly)}
         ${isCoachReview ? "" : memberSuggestionField("mortgage", mortgage, canSuggest)}
         ${coachPlanField("mortgage", mortgage, isCoachReview)}
-        ${computedField("Previously paid this period", money(mortgage.paidBefore), "mortgage-previously-paid")}
+        ${moneyField("Previously paid this period", "mortgage.paidBefore", mortgage.paidBefore, form.status === "approved" || !mortgage.nextDueDate)}
         ${computedField("Payment still needed", money(paymentRemaining), "mortgage-payment-needed")}
       </div>
       <div class="savings-progress-block">${progressBar(progress, `${Math.round(progress)}% of mortgage paid`)}</div>
@@ -7048,15 +7097,11 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
       return;
     }
   }
-  if (form.data.housingPaymentType === "mortgage" && calc.mortgageContribution > 0 &&
-      (!member.financialInventory.mortgage.nextDueDate || form.data.mortgage.nextDueDate !== member.financialInventory.mortgage.nextDueDate)) {
-    showToast("Enter a mortgage due date so this payment can be tracked.");
-    return;
-  }
-  if (form.data.housingPaymentType === "mortgage" && calc.mortgageContribution > paymentPeriodSummary(
-    member.financialInventory.mortgage, form.data.mortgage.nextDueDate,
-    form.data.mortgage.periodAmount ?? member.financialInventory.mortgage.paymentAmount).remaining) {
-    showToast("The mortgage payment exceeds the unpaid amount for this period. Update the worksheet before finalizing.");
+  const mortgagePlan = form.data.housingPaymentType === "mortgage"
+    ? mortgageFinalizationPlan(form.data.mortgage, member.financialInventory.mortgage, calc.mortgageContribution)
+    : null;
+  if (mortgagePlan?.error) {
+    showToast(mortgagePlan.error);
     return;
   }
   form.status = "approved";
@@ -7146,8 +7191,16 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
   member.financialInventory.studentLoans = preserveSavedDates(member.carryForward.studentLoans || [], member.financialInventory.studentLoans);
   const savedMortgage = member.financialInventory.mortgage;
   if (form.data.housingPaymentType === "mortgage") {
-    recordMortgagePayment(savedMortgage, form.data.mortgage.nextDueDate, calc.mortgageContribution,
-      `${form.id}:mortgage`, form.data.mortgage.periodAmount ?? savedMortgage.paymentAmount);
+    const dueDate = form.data.mortgage.nextDueDate;
+    applyMortgagePriorPaidCorrection(savedMortgage, dueDate, mortgagePlan);
+    recordMortgagePayment(savedMortgage, dueDate, calc.mortgageContribution,
+      `${form.id}:mortgage`, mortgagePlan.total);
+    if (dueDate && savedMortgage.nextDueDate === dueDate && mortgagePlan.total > 0 &&
+        paymentPeriodSummary(savedMortgage, dueDate, mortgagePlan.total).remaining === 0) {
+      savedMortgage.paidDueDate = dueDate;
+      savedMortgage.nextDueDate = nextPaymentPeriod(dueDate, "1");
+      normalizeMortgageDates(savedMortgage);
+    }
     savedMortgage.currentBalance = member.carryForward.mortgage.currentBalance;
     member.carryForward.mortgage = clone(savedMortgage);
   }
@@ -8836,7 +8889,15 @@ document.addEventListener("input", (event) => {
   const input = event.target.closest("[data-path]");
   if (!input || !activeFormId) return;
   const form = appState.forms[activeFormId];
-  setAtPath(form.data, input.dataset.path, currencyInputStorageValue(input));
+  if (input.dataset.path === "mortgage.paidBefore") {
+    const saved = appState.accounts[form.ownerEmail]?.financialInventory?.mortgage;
+    if (!editMortgagePreviouslyPaid(form, saved, currencyInputStorageValue(input))) return;
+    const remainingInput = document.querySelector('[data-path="mortgage.paymentAmount"]');
+    if (remainingInput) remainingInput.value = moneyInputValue(form.data.mortgage.paymentAmount);
+    if (event.type === "change") input.value = moneyInputValue(form.data.mortgage.paidBefore);
+  } else {
+    setAtPath(form.data, input.dataset.path, currencyInputStorageValue(input));
+  }
   if (input.dataset.path.endsWith(".memberSuggestion")) {
     // A revised member plan requires a fresh coach decision.
     setAtPath(form.data, input.dataset.path.replace(/memberSuggestion$/, "coachDecision"), "");
@@ -9090,7 +9151,15 @@ document.addEventListener("change", async (event) => {
   const input = event.target.closest("[data-path]");
   if (!input || !activeFormId) return;
   const form = appState.forms[activeFormId];
-  setAtPath(form.data, input.dataset.path, currencyInputStorageValue(input));
+  if (input.dataset.path === "mortgage.paidBefore") {
+    const saved = appState.accounts[form.ownerEmail]?.financialInventory?.mortgage;
+    if (!editMortgagePreviouslyPaid(form, saved, currencyInputStorageValue(input))) return;
+    const remainingInput = document.querySelector('[data-path="mortgage.paymentAmount"]');
+    if (remainingInput) remainingInput.value = moneyInputValue(form.data.mortgage.paymentAmount);
+    if (event.type === "change") input.value = moneyInputValue(form.data.mortgage.paidBefore);
+  } else {
+    setAtPath(form.data, input.dataset.path, currencyInputStorageValue(input));
+  }
   if (input.dataset.path.endsWith(".memberSuggestion")) {
     // A revised member plan requires a fresh coach decision.
     setAtPath(form.data, input.dataset.path.replace(/memberSuggestion$/, "coachDecision"), "");
