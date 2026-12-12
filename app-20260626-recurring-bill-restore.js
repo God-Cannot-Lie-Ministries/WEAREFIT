@@ -269,7 +269,7 @@ function todayValue() {
 }
 
 function blankBill() {
-  return { id: uid("bill"), name: "", dueDate: "", amount: "", memberSuggestion: "", coachDecision: "" };
+  return { id: uid("bill"), name: "", dueDate: "", amount: "", memberSuggestion: "", coachDecision: "", paymentCardId: "", paymentCardName: "" };
 }
 
 function blankCreditCard() {
@@ -1085,12 +1085,57 @@ function applyMortgagePriorPaidCorrection(saved, dueDate, plan) {
   if (saved.paidDueDate === dueDate && plan.paid < plan.total) saved.paidDueDate = "";
 }
 
+function billUsesCard(row = {}) {
+  return Boolean(row.paymentCardId);
+}
+
+function savedBillPaymentCards(form) {
+  return (appState.accounts[form.ownerEmail]?.financialInventory?.creditCards || []).filter((card) => card.id && String(card.account || "").trim());
+}
+
+function billPaymentAccountLabel(row) {
+  return billUsesCard(row) ? (row.paymentCardName || "Selected credit card") : "Pay from check";
+}
+
+function billPaymentAccountSelect(form, row, key, index, readOnly) {
+  const cards = savedBillPaymentCards(form);
+  const selected = row.paymentCardId || "";
+  const missing = selected && !cards.some((card) => card.id === selected);
+  const locked = readOnly || form.status === "approved";
+  return `<div class="member-suggestion-inline bill-payment-account"><span>Payment account</span>
+    <select class="table-input member-suggestion-select" aria-label="Payment account for ${escapeHtml(row.name || "bill")}" data-path="bills.${key}.${index}.paymentCardId" ${locked ? "disabled" : ""}>
+      <option value="" ${!selected ? "selected" : ""}>Pay from check</option>
+      ${locked && selected ? `<option value="${escapeHtml(selected)}" selected>${escapeHtml(billPaymentAccountLabel(row))}</option>` :
+        `${missing ? `<option value="${escapeHtml(selected)}" selected>${escapeHtml(billPaymentAccountLabel(row))} (no longer on file)</option>` : ""}
+        ${cards.map((card) => `<option value="${escapeHtml(card.id)}" ${selected === card.id ? "selected" : ""}>${escapeHtml(card.account)}</option>`).join("")}`}
+    </select></div>`;
+}
+
+function setBillPaymentAccount(form, path, value) {
+  if (form.status === "approved") return false;
+  const row = getAtPath(form.data, path.replace(/\.paymentCardId$/, ""));
+  if (!row) return false;
+  const card = value && savedBillPaymentCards(form).find((item) => item.id === value);
+  if (value && !card) return false;
+  row.paymentCardId = card ? card.id : "";
+  row.paymentCardName = card ? card.account : "";
+  return true;
+}
+
+function billFundingTotals(rows) {
+  const planned = rows.filter(shouldPayThisCheck);
+  return {
+    check: currencyValue(planned.filter((row) => !billUsesCard(row)).reduce((sum, row) => sum + currencyValue(row.amount), 0)),
+    card: currencyValue(planned.filter(billUsesCard).reduce((sum, row) => sum + currencyValue(row.amount), 0)),
+  };
+}
+
 function billPaymentProgress(row) {
   if (!row.name && !currencyValue(row.amount) && !currencyValue(row.paidBefore)) return "";
   const paidBefore = currencyValue(row.paidBefore);
   const total = currencyValue(row.periodAmount ?? row.amount);
   const payment = shouldPayThisCheck(row) ? currencyValue(row.amount) : 0;
-  return `${money(paidBefore)} previously paid · ${money(Math.max(0, total - paidBefore - payment))} remaining after this check`;
+  return `${money(paidBefore)} previously paid · ${money(Math.max(0, total - paidBefore - payment))} remaining after planned payment${billUsesCard(row) ? ` · Use ${billPaymentAccountLabel(row)}` : ""}`;
 }
 
 function recurringBillToWorksheetBill(bill) {
@@ -1189,6 +1234,8 @@ function syncWorksheetBillsWithProfile(existingBills = [], profileBills = [], sc
         ...clone(bill),
         ...profileBill,
         id: bill.id,
+        paymentCardId: bill.paymentCardId || "",
+        paymentCardName: bill.paymentCardName || "",
         amount: bill.periodAmount !== undefined && bill.dueDate === profileBill.dueDate &&
           currencyValue(bill.amount) !== currencyValue(Number(bill.periodAmount) - Number(bill.paidBefore || 0))
           ? String(Math.min(currencyValue(bill.amount), currencyValue(profileBill.amount))) : profileBill.amount,
@@ -2255,10 +2302,9 @@ function calculate(form) {
   const additionalIncome = currencyValue(data.overview.additionalIncome);
   const totalIncome = currencyValue(thisCheck + additionalIncome);
   const tithe = Math.round(totalIncome * 0.1);
-  const fixedBills = currencyValue(Object.values(data.bills)
-    .flat()
-    .filter((item) => shouldPayThisCheck(item))
-    .reduce((sum, item) => sum + (Number(item.amount) || 0), 0));
+  const billFunding = billFundingTotals(Object.values(data.bills).flat());
+  const fixedBills = billFunding.check;
+  const cardFundedBills = billFunding.card;
   const creditCards = currencyValue(data.creditCards.reduce(
     (sum, item) => sum + effectiveContribution(item),
     0,
@@ -2327,7 +2373,7 @@ function calculate(form) {
     : 0;
   const approvedBills = Object.values(data.bills)
     .flat()
-    .filter((bill) => bill.coachDecision === "this_check")
+    .filter((bill) => bill.coachDecision === "this_check" && !billUsesCard(bill))
     .reduce((sum, bill) => sum + (Number(bill.amount) || 0), 0);
 
   return {
@@ -2336,6 +2382,7 @@ function calculate(form) {
     totalIncome,
     tithe,
     fixedBills,
+    cardFundedBills,
     creditCards,
     debtContributions,
     studentLoanContributions,
@@ -4893,7 +4940,8 @@ function sessionReviewCard(session, viewer) {
       <div class="session-review-grid">
         ${sessionDetail("Coach feedback notes", session.coachNotes || "N/A")}
         ${sessionDetail("Action steps before next session", session.actionSteps || "Continue following the completed worksheet.")}
-        ${sessionListDetail("Bills to Pay This Check", session.billsToPayThisCheck || session.billsPaid)}
+        ${sessionListDetail("Bills to Pay From Check", session.billsToPayThisCheck || session.billsPaid)}
+        ${session.cardBillsToPay?.length ? sessionListDetail("Bills to Pay by Card", session.cardBillsToPay) : ""}
         ${sessionListDetail("Future Bills / Waiting for Next Check", session.futureBills || session.billsLeft)}
         ${sessionListDetail("Rollovers", session.allocations)}
         ${sessionListDetail("Savings withdrawals", session.savingsWithdrawals)}
@@ -4974,8 +5022,9 @@ function createSessionReview(form, coach, coachNotes, actionSteps) {
   const member = appState.accounts[form.ownerEmail];
   const paid = Object.values(form.data.bills)
     .flat()
-    .filter((bill) => bill.name && shouldPayThisCheck(bill))
+    .filter((bill) => bill.name && shouldPayThisCheck(bill) && !billUsesCard(bill))
     .map((bill) => `${bill.name} (${money(bill.amount)})`);
+  const cardBills = worksheetDecisionItems(form).cardPayNow.map(paymentItemLine);
   const left = Object.values(form.data.bills)
     .flat()
     .filter((bill) => bill.name && !shouldPayThisCheck(bill))
@@ -4990,7 +5039,7 @@ function createSessionReview(form, coach, coachNotes, actionSteps) {
   const normalizedCoachNotes = coachNotes || "N/A";
   const normalizedActionSteps = actionSteps || "N/A";
   const memberNotes = form.data.notes || "N/A";
-  const aiSummary = `${form.assignedName || member.name} completed a F.I.T. paycheck-planning session${coach ? ` with ${coach.name}` : ""}. Total income for this check was ${money(calc.totalIncome)}, including ${money(calc.additionalIncome)} in additional income. The rounded tithe was ${titheMoney(calc.tithe)}, planned before bills and rollovers. Bills to Pay This Check: ${paid.length ? paid.join("; ") : "none"}. Future Bills / Waiting for Next Check: ${left.length ? left.join("; ") : "none"}. Rollovers total ${money(calc.allocationTotal)}, leaving ${money(calc.available)} available. ${savingsWithdrawals.length ? `Savings withdrawals recorded: ${savingsWithdrawals.join("; ")}.` : "No savings withdrawals were recorded for this form."} Coach notes: ${normalizedCoachNotes}. Member notes: ${memberNotes}.`;
+  const aiSummary = `${form.assignedName || member.name} completed a F.I.T. paycheck-planning session${coach ? ` with ${coach.name}` : ""}. Total income for this check was ${money(calc.totalIncome)}, including ${money(calc.additionalIncome)} in additional income. The rounded tithe was ${titheMoney(calc.tithe)}, planned before bills and rollovers. Bills to Pay This Check: ${paid.length ? paid.join("; ") : "none"}. Bills to pay by card (not deducted from check): ${cardBills.length ? cardBills.join("; ") : "none"}. Future Bills / Waiting for Next Check: ${left.length ? left.join("; ") : "none"}. Rollovers total ${money(calc.allocationTotal)}, leaving ${money(calc.available)} available. ${savingsWithdrawals.length ? `Savings withdrawals recorded: ${savingsWithdrawals.join("; ")}.` : "No savings withdrawals were recorded for this form."} Coach notes: ${normalizedCoachNotes}. Member notes: ${memberNotes}.`;
   return {
     id: uid("session"),
     formId: form.id,
@@ -5008,6 +5057,7 @@ function createSessionReview(form, coach, coachNotes, actionSteps) {
     billsPaid: paid,
     billsLeft: left,
     billsToPayThisCheck: paid,
+    cardBillsToPay: cardBills,
     futureBills: left,
     allocations,
     savingsWithdrawals,
@@ -5415,7 +5465,7 @@ function worksheetJumpNav(form, activeSection = "overview") {
       <span>Jump to section</span>
       ${link("overview", "Paycheck overview")}
       ${form.data.housingPaymentType === "mortgage" ? link("mortgage", "Mortgage") : ""}
-      ${link("bills", "Fixed bills")}
+      ${link("bills", "Bills")}
       ${link("cards", "Credit cards")}
       ${link("savings", "Savings")}
       ${link("debt", "Debt")}
@@ -5589,8 +5639,8 @@ function billsPanel(form, calc, readOnly, isCoachReview) {
   return `
     <section class="panel" id="bills">
       <div class="panel-heading">
-        <div><h3>Fixed bills</h3><p>Housing, utilities, subscriptions, and other bills</p></div>
-        <span class="badge"><span data-live-fixed-bills>${money(calc.fixedBills)}</span> total</span>
+        <div><h3>Bills</h3><p>Choose Pay from check or a saved credit card for each planned payment.</p></div>
+        <span class="badge"><span data-live-fixed-bills>${money(calc.fixedBills)}</span> from check · <span data-live-card-funded-bills>${money(calc.cardFundedBills)}</span> by card</span>
       </div>
       <div class="panel-body bill-sections">
         ${billGroups.map(([key, label]) => billGroup(form, key, label, readOnly, isCoachReview)).join("")}
@@ -5601,7 +5651,7 @@ function billsPanel(form, calc, readOnly, isCoachReview) {
 
 function billGroup(form, key, label, readOnly, isCoachReview) {
   const rows = form.data.bills[key];
-  const subtotal = currencyValue(rows.filter(shouldPayThisCheck).reduce((sum, item) => sum + (Number(item.amount) || 0), 0));
+  const funding = billFundingTotals(rows);
   const canSuggest = !readOnly && !isCoachReview && form.status !== "approved";
   return `
     <section class="subpanel">
@@ -5611,7 +5661,7 @@ function billGroup(form, key, label, readOnly, isCoachReview) {
       </div>
       <div class="data-table-wrap">
         <table class="data-table compact bills-table ${isCoachReview ? "coach-review" : ""}">
-          <thead><tr><th style="width:${isCoachReview ? "30%" : "42%"}">Bill</th><th style="width:${isCoachReview ? "22%" : "26%"}">Due date</th><th style="width:${isCoachReview ? "18%" : "22%"}">This check’s payment</th>${isCoachReview ? `<th style="width:22%">Coach plan</th>` : ""}<th style="width:${isCoachReview ? "8%" : "10%"}"></th></tr></thead>
+          <thead><tr><th style="width:${isCoachReview ? "30%" : "42%"}">Bill</th><th style="width:${isCoachReview ? "22%" : "26%"}">Due date</th><th style="width:${isCoachReview ? "18%" : "22%"}">Planned payment</th>${isCoachReview ? `<th style="width:22%">Coach plan</th>` : ""}<th style="width:${isCoachReview ? "8%" : "10%"}"></th></tr></thead>
           <tbody>
             ${rows.map((row, index) => `
               <tr data-worksheet-bill="${escapeHtml(row.profileBillId || "")}" tabindex="-1">
@@ -5620,7 +5670,7 @@ function billGroup(form, key, label, readOnly, isCoachReview) {
                   ${isCoachReview ? "" : `<div class="member-suggestion-inline"><span>Your suggestion</span>${memberSuggestionControl(`bills.${key}.${index}.memberSuggestion`, row.memberSuggestion, canSuggest)}${row.coachDecision ? `<small>Coach plan: ${paymentTimingLabel(row.coachDecision, "Not reviewed")}</small>` : ""}</div>`}
                 </td>
                 <td data-mobile-label="Due date"><input class="table-input" type="date" data-current-calendar data-path="bills.${key}.${index}.dueDate" value="${row.dueDate}" ${readOnly || row.profileBillId ? "disabled" : ""}></td>
-                <td data-mobile-label="This check’s payment"><div class="money-input-wrap"><input class="table-input" type="text" inputmode="decimal" data-currency-input data-path="bills.${key}.${index}.amount" value="${moneyInputValue(row.amount)}" placeholder="0.00" ${readOnly ? "disabled" : ""}></div><small data-bill-progress="${key}.${index}">${billPaymentProgress(row)}</small></td>
+                <td data-mobile-label="Planned payment"><div class="money-input-wrap"><input class="table-input" type="text" inputmode="decimal" data-currency-input data-path="bills.${key}.${index}.amount" value="${moneyInputValue(row.amount)}" placeholder="0.00" ${readOnly ? "disabled" : ""}></div>${billPaymentAccountSelect(form, row, key, index, readOnly)}<small data-bill-progress="${key}.${index}">${escapeHtml(billPaymentProgress(row))}</small></td>
                 ${isCoachReview ? `<td data-mobile-label="Coach plan">${billDecisionControl(`bills.${key}.${index}.coachDecision`, row.coachDecision, true, row.memberSuggestion, `bills.${key}.${index}`)}</td>` : ""}
                 <td class="mobile-row-action">${readOnly ? "" : `<button class="icon-btn danger" type="button" title="Remove row" aria-label="Remove row" data-remove-row="bills.${key}.${index}">×</button>`}</td>
               </tr>
@@ -5628,7 +5678,7 @@ function billGroup(form, key, label, readOnly, isCoachReview) {
           </tbody>
         </table>
       </div>
-      <div class="table-total"><span>Subtotal</span><strong data-live-bill-subtotal="${key}">${money(subtotal)}</strong></div>
+      <div class="table-total"><span>From check <strong data-live-bill-subtotal="${key}">${money(funding.check)}</strong></span><span>By card <strong data-live-bill-card-subtotal="${key}">${money(funding.card)}</strong></span></div>
     </section>
   `;
 }
@@ -6306,7 +6356,8 @@ function summaryPanel(calc) {
         ${summaryRow("Additional income", money(calc.additionalIncome))}
         ${summaryRow("Total income", money(calc.totalIncome), false, "total-income")}
         ${summaryRow("Tithe (10%)", titheMoney(calc.tithe), false, "tithe")}
-        ${summaryRow("Fixed bills", money(calc.fixedBills), false, "fixed-bills")}
+        ${summaryRow("Bills from check", money(calc.fixedBills), false, "fixed-bills")}
+        ${summaryRow("Bills by card (not deducted)", money(calc.cardFundedBills), false, "card-funded-bills")}
         ${summaryRow("Credit cards", money(calc.creditCards), false, "credit-cards")}
         ${summaryRow("Debt contributions", money(calc.debtContributions), false, "debt-contributions")}
         ${summaryRow("Student loan contributions", money(calc.studentLoanContributions), false, "student-loan-contributions")}
@@ -6565,6 +6616,7 @@ function refreshLiveAvailable(form) {
   const calc = calculate(form);
   const liveTotals = {
     "fixed-bills": calc.fixedBills,
+    "card-funded-bills": calc.cardFundedBills,
     "credit-cards": calc.creditCards,
     "debt-contributions": calc.debtContributions,
     "student-loan-contributions": calc.studentLoanContributions,
@@ -6579,8 +6631,11 @@ function refreshLiveAvailable(form) {
   });
   document.querySelectorAll("[data-live-bill-subtotal]").forEach((element) => {
     const rows = form.data.bills[element.dataset.liveBillSubtotal] || [];
-    element.textContent = money(currencyValue(rows.filter(shouldPayThisCheck)
-      .reduce((sum, row) => sum + (Number(row.amount) || 0), 0)));
+    element.textContent = money(billFundingTotals(rows).check);
+  });
+  document.querySelectorAll("[data-live-bill-card-subtotal]").forEach((element) => {
+    const rows = form.data.bills[element.dataset.liveBillCardSubtotal] || [];
+    element.textContent = money(billFundingTotals(rows).card);
   });
   const mortgagePaymentRemaining = currencyValue(Math.max(
     0,
@@ -6821,11 +6876,13 @@ function showShareModal(formId) {
           ${metric("Check date", dateLabel(form.data.overview.checkDate))}
           ${metric("Paycheck", money(calc.thisCheck))}
           ${metric("Tithe", titheMoney(calc.tithe))}
-          ${metric("Bills this check", money(review.payNowTotal))}
+          ${metric("Payments from check", money(review.payNowTotal))}
+          ${metric("Bills by card (not deducted)", money(calc.cardFundedBills))}
           ${metric("Left to budget", money(calc.available))}
         </section>
         <div class="submit-review-columns">
-          <div class="submit-review-list"><h4>Bills to pay this check</h4>${reviewList(review.payNow, "No bills selected for this check.")}</div>
+          <div class="submit-review-list"><h4>Payments from check</h4>${reviewList(review.payNow, "No payments selected from this check.")}</div>
+          <div class="submit-review-list"><h4>Bills to pay by card</h4>${reviewList(review.cardPayNow, "No card-funded bills.")}</div>
           <div class="submit-review-list"><h4>Waiting for next check</h4>${reviewList(review.waiting, "No bills are waiting for the next check.")}</div>
           <div class="submit-review-list"><h4>Budget layout</h4>${reviewList(review.budget, "No budget categories entered.")}</div>
           <div class="submit-review-list"><h4>Rollovers</h4>${reviewList(review.rollovers, "No rollovers entered.")}</div>
@@ -6861,17 +6918,19 @@ function reviewList(items, emptyText) {
 
 function worksheetDecisionItems(form) {
   const payNow = [];
+  const cardPayNow = [];
   const waiting = [];
-  const pushItem = (row, label, amount, dueDate = "") => {
+  const pushItem = (row, label, amount, dueDate = "", isBill = false) => {
     const value = currencyValue(amount);
     if (!label || !value) return;
-    const item = { label, amount: value, dueDate };
-    (shouldPayThisCheck(row) ? payNow : waiting).push(item);
+    const cardName = isBill && billUsesCard(row) ? billPaymentAccountLabel(row) : "";
+    const item = { label, amount: value, dueDate, cardName };
+    (shouldPayThisCheck(row) ? (cardName ? cardPayNow : payNow) : waiting).push(item);
   };
   Object.values(form.data.bills || {})
     .flat()
     .filter((bill) => bill.name)
-    .forEach((bill) => pushItem(bill, bill.name, bill.amount, bill.dueDate));
+    .forEach((bill) => pushItem(bill, bill.name, bill.amount, bill.dueDate, true));
   (form.data.creditCards || [])
     .filter((card) => card.account)
     .forEach((card) => pushItem(card, `Credit card: ${card.account}`, card.contribution, card.dueDate));
@@ -6889,16 +6948,17 @@ function worksheetDecisionItems(form) {
   (form.data.allocations || [])
     .filter((item) => item.account || item.amount)
     .forEach((item) => pushItem(item, `Rollover to ${item.account || item.type?.replaceAll("_", " ") || "selected account"}`, item.amount));
-  return { payNow, waiting };
+  return { payNow, cardPayNow, waiting };
 }
 
 function paymentItemLine(item) {
-  return `${item.label} - ${money(item.amount)}${item.dueDate ? ` due ${dateLabel(item.dueDate)}` : ""}`;
+  return `${item.label} - ${money(item.amount)}${item.dueDate ? ` due ${dateLabel(item.dueDate)}` : ""}${item.cardName ? ` · PAY WITH ${item.cardName}` : ""}`;
 }
 
 function worksheetSubmitReview(form, calc) {
   const decisionItems = worksheetDecisionItems(form);
   const payNow = decisionItems.payNow.map(paymentItemLine);
+  const cardPayNow = decisionItems.cardPayNow.map(paymentItemLine);
   const waiting = decisionItems.waiting.map(paymentItemLine);
   const budget = (form.data.variableSpending || [])
     .filter((item) => item.category || currencyValue(item.budgeted))
@@ -6908,6 +6968,7 @@ function worksheetSubmitReview(form, calc) {
     .map((item) => `${item.account || item.type?.replaceAll("_", " ") || "Rollover"} - ${money(item.amount)}`);
   return {
     payNow,
+    cardPayNow,
     waiting,
     budget,
     rollovers,
@@ -6960,6 +7021,7 @@ function printWorksheetSummary(formId) {
     .sort((a, b) => new Date(b.sessionDate) - new Date(a.sessionDate))[0];
   const decisionItems = worksheetDecisionItems(form);
   const billsPaid = decisionItems.payNow.map(paymentItemLine);
+  const cardBills = decisionItems.cardPayNow.map(paymentItemLine);
   const billsRemaining = decisionItems.waiting.map(paymentItemLine);
   const mortgagePaymentRemaining = currencyValue(Math.max(
     0,
@@ -7003,7 +7065,8 @@ function printWorksheetSummary(formId) {
           : ""
       }
     </div>
-    <div class="two"><section class="section"><h2>Bills to Pay This Check</h2>${printList(billsPaid)}</section><section class="section"><h2>Future Bills / Waiting for Next Check</h2>${printList(billsRemaining)}</section></div>
+    <div class="two"><section class="section"><h2>Payments from This Check</h2>${printList(billsPaid)}</section><section class="section"><h2>Future Bills / Waiting for Next Check</h2>${printList(billsRemaining)}</section></div>
+    ${cardBills.length ? `<section class="section"><h2>Bills to Pay by Credit Card — ${money(calc.cardFundedBills)}</h2><p>Payment reminders: use the named card for each bill. These amounts are not deducted from the paycheck.</p>${printList(cardBills)}</section>` : ""}
     <section class="section"><h2>Budget layout</h2>${printList(budgetRows, "No budget categories recorded")}</section>
     <div class="two"><section class="section"><h2>Rollovers</h2>${printList(allocations)}</section><section class="section"><h2>Savings Withdrawals</h2>${printList(savingsWithdrawals)}</section></div>
     <h2>Session notes</h2><div class="three">
@@ -7080,6 +7143,16 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
     return;
   }
   const paymentRows = Object.values(form.data.bills).flat();
+  const paymentCards = savedBillPaymentCards(form);
+  for (const row of paymentRows) {
+    if (!shouldPayThisCheck(row) || !billUsesCard(row) || currencyValue(row.amount) <= 0) continue;
+    const card = paymentCards.find((item) => item.id === row.paymentCardId);
+    if (!card) {
+      showToast(`${row.name}: select a current saved payment card or Pay from check before finalizing.`);
+      return;
+    }
+    row.paymentCardName = card.account;
+  }
   const paymentsByPeriod = new Map();
   for (const row of paymentRows) {
     if (!shouldPayThisCheck(row)) continue;
@@ -8889,7 +8962,9 @@ document.addEventListener("input", (event) => {
   const input = event.target.closest("[data-path]");
   if (!input || !activeFormId) return;
   const form = appState.forms[activeFormId];
-  if (input.dataset.path === "mortgage.paidBefore") {
+  if (/^bills\.[^.]+\.\d+\.paymentCardId$/.test(input.dataset.path)) {
+    if (!setBillPaymentAccount(form, input.dataset.path, input.value)) return;
+  } else if (input.dataset.path === "mortgage.paidBefore") {
     const saved = appState.accounts[form.ownerEmail]?.financialInventory?.mortgage;
     if (!editMortgagePreviouslyPaid(form, saved, currencyInputStorageValue(input))) return;
     const remainingInput = document.querySelector('[data-path="mortgage.paymentAmount"]');
@@ -9151,7 +9226,9 @@ document.addEventListener("change", async (event) => {
   const input = event.target.closest("[data-path]");
   if (!input || !activeFormId) return;
   const form = appState.forms[activeFormId];
-  if (input.dataset.path === "mortgage.paidBefore") {
+  if (/^bills\.[^.]+\.\d+\.paymentCardId$/.test(input.dataset.path)) {
+    if (!setBillPaymentAccount(form, input.dataset.path, input.value)) return;
+  } else if (input.dataset.path === "mortgage.paidBefore") {
     const saved = appState.accounts[form.ownerEmail]?.financialInventory?.mortgage;
     if (!editMortgagePreviouslyPaid(form, saved, currencyInputStorageValue(input))) return;
     const remainingInput = document.querySelector('[data-path="mortgage.paymentAmount"]');
