@@ -783,10 +783,7 @@ function normalizeStateModels(state) {
     form.data.savings = { goal: "", current: "", contribution: "", memberSuggestion: "", coachDecision: "", ...(form.data.savings || {}) };
     const owner = state.accounts?.[form.ownerEmail];
     if (form.status === "draft" && owner) {
-      billGroups.forEach(([key]) => {
-        const profileBills = owner.financialInventory.recurringBills.filter((bill) => bill.category === key);
-        form.data.bills[key] = syncWorksheetBillsWithProfile(form.data.bills[key], profileBills, `${form.id}:${key}`);
-      });
+      syncFormRecurringBills(form, owner);
       for (const key of ["creditCards", "debts", "studentLoans"]) {
         for (const row of form.data[key] || []) {
           const saved = owner.financialInventory[key].find((item) => (row.id && item.id === row.id) ||
@@ -1056,7 +1053,7 @@ function worksheetBillsFromUpcomingProfile(profileBills = []) {
   return rows;
 }
 
-function syncWorksheetBillsWithProfile(existingBills = [], profileBills = [], scope = "") {
+function syncWorksheetBillsWithProfile(existingBills = [], profileBills = [], scope = "", allProfileBills = profileBills) {
   const profileRows = profileBills
     .filter(isUpcomingRecurringBill)
     .map((bill) => {
@@ -1065,6 +1062,7 @@ function syncWorksheetBillsWithProfile(existingBills = [], profileBills = [], sc
       return row;
     });
   const profileById = new Map(profileRows.filter((bill) => bill.profileBillId).map((bill) => [bill.profileBillId, bill]));
+  const savedById = new Map(allProfileBills.filter((bill) => bill.id && bill.name).map((bill) => [bill.id, bill]));
   const profileByName = new Map(
     profileRows.map((bill) => [String(bill.name).trim().toLowerCase(), bill]),
   );
@@ -1079,10 +1077,14 @@ function syncWorksheetBillsWithProfile(existingBills = [], profileBills = [], sc
         return null;
       }
       const nameKey = String(bill.name || "").trim().toLowerCase();
-      const profileBill = bill.profileBillId ? profileById.get(bill.profileBillId) : profileByName.get(nameKey);
-      // Do not retain unsaved, deleted, paid or out-of-window historical bill rows.
+      const saved = bill.profileBillSelected && savedById.get(bill.profileBillId);
+      // The lookahead window is for automatic suggestions only. Explicit choices
+      // remain on this worksheet while the source bill still exists in the profile.
+      const profileBill = saved
+        ? recurringBillToWorksheetBill(saved)
+        : bill.profileBillId ? profileById.get(bill.profileBillId) : profileByName.get(nameKey);
       if (!profileBill) return null;
-      if ((profileBill.profileBillId && usedProfileIds.has(profileBill.profileBillId)) || usedNames.has(nameKey)) return null;
+      if ((profileBill.profileBillId && usedProfileIds.has(profileBill.profileBillId)) || usedNames.has(String(profileBill.name || "").trim().toLowerCase())) return null;
       if (profileBill.profileBillId) usedProfileIds.add(profileBill.profileBillId);
       usedNames.add(String(profileBill.name || "").trim().toLowerCase());
       return {
@@ -1117,6 +1119,24 @@ function syncWorksheetBillsWithProfile(existingBills = [], profileBills = [], sc
   return synced;
 }
 
+function syncFormRecurringBills(form, account) {
+  const savedBills = (account.financialInventory.recurringBills || []).filter((bill) => !deletedRecurringBillId(account, bill));
+  const explicitGroups = new Map();
+  billGroups.forEach(([key]) => {
+    (form.data.bills[key] || []).forEach((row) => {
+      if (row.profileBillSelected && row.profileBillId && !explicitGroups.has(row.profileBillId)) explicitGroups.set(row.profileBillId, key);
+    });
+  });
+  billGroups.forEach(([key]) => {
+    const rows = (form.data.bills[key] || []).filter((row) =>
+      !explicitGroups.has(row.profileBillId) || explicitGroups.get(row.profileBillId) === key);
+    const automatic = savedBills.filter((bill) => bill.category === key &&
+      (!explicitGroups.has(bill.id) || explicitGroups.get(bill.id) === key));
+    const allowed = savedBills.filter((bill) => !explicitGroups.has(bill.id) || explicitGroups.get(bill.id) === key);
+    form.data.bills[key] = syncWorksheetBillsWithProfile(rows, automatic, `${form.id}:${key}`, allowed);
+  });
+}
+
 function syncWorksheetAccountsWithProfile(existingRows = [], profileRows = [], blankFactory, minimumRows, paymentPlan = null) {
   const existingByAccount = new Map(
     existingRows
@@ -1148,12 +1168,7 @@ function syncDraftFormsWithFinancialProfile(account) {
     .forEach((form) => {
       form.ownerName = account.name;
       form.assignedName = formAssigneeName(account, form.assignedPerson);
-      billGroups.forEach(([key]) => {
-        const profileBills = account.financialInventory.recurringBills.filter(
-          (bill) => bill.category === key,
-        );
-        form.data.bills[key] = syncWorksheetBillsWithProfile(form.data.bills[key], profileBills);
-      });
+      syncFormRecurringBills(form, account);
       form.data.creditCards = syncWorksheetAccountsWithProfile(
         form.data.creditCards,
         account.financialInventory.creditCards,
@@ -6348,6 +6363,19 @@ function removeAtPath(object, path) {
   target.splice(index, 1);
 }
 
+function assignSelectedWorksheetBill(form, category, index, saved) {
+  const row = form.data.bills[category]?.[Number(index)];
+  if (!row || !saved?.id) return false;
+  if (Object.values(form.data.bills).flat().some((other) => other !== row && other.profileBillId === saved.id)) return false;
+  if (row.profileBillId === saved.id) {
+    // Preserve edits to a bill already selected; a later sync updates its saved date.
+    row.profileBillSelected = true;
+  } else {
+    Object.assign(row, recurringBillToWorksheetBill(saved), { id: row.id, profileBillSelected: true });
+  }
+  return true;
+}
+
 function applyRecurringBillSuggestion(input, form) {
   const account = appState.accounts[form.ownerEmail];
   const suggestion = account.financialInventory?.recurringBills.find(
@@ -6356,11 +6384,14 @@ function applyRecurringBillSuggestion(input, form) {
   if (!suggestion) return;
   const [category, index] = input.dataset.billSuggestion.split(".");
   const bill = form.data.bills[category][Number(index)];
-  Object.assign(bill, recurringBillToWorksheetBill(suggestion), { id: bill.id });
+  if (!assignSelectedWorksheetBill(form, category, index, suggestion)) return;
   const dueDateInput = document.querySelector(
     `input[data-path="bills.${category}.${index}.dueDate"]`,
   );
-  if (dueDateInput) dueDateInput.value = bill.dueDate;
+  if (dueDateInput) {
+    dueDateInput.value = bill.dueDate;
+    dueDateInput.disabled = Boolean(bill.profileBillId);
+  }
   const amountInput = document.querySelector(
     `input[data-path="bills.${category}.${index}.amount"]`,
   );
@@ -7833,12 +7864,18 @@ document.addEventListener("click", async (event) => {
     );
     const bill = form.data.bills[category]?.[Number(rowIndex)];
     if (suggestion && bill) {
-      Object.assign(bill, recurringBillToWorksheetBill(suggestion), { id: bill.id });
+      if (!assignSelectedWorksheetBill(form, category, rowIndex, suggestion)) {
+        showToast(`${suggestion.name} is already on this worksheet.`);
+        return;
+      }
       form.updatedAt = new Date().toISOString();
       saveState();
       selectedBill.closest(".modal-backdrop")?.remove();
       renderEditor();
       showToast(`${suggestion.name} added to this worksheet.`);
+      productionBackend.saveNow?.(appState).catch((error) => {
+        console.warn("Worksheet selection sync will retry", error);
+      });
     }
     return;
   }
@@ -9096,9 +9133,15 @@ async function refreshPortalFromBackend() {
   if (portalRefreshBlocked()) return;
   portalRefreshInProgress = true;
   lastPortalRefreshAt = Date.now();
+  const saveAtRefreshStart = lastLocalSaveAt;
   try {
     const hydrated = await productionBackend.hydrate({ requireSession: true });
     if (!hydrated) return;
+    // Discard responses that started before a new local save, even on a slow network.
+    if (lastLocalSaveAt !== saveAtRefreshStart) {
+      schedulePortalRefresh(1700);
+      return;
+    }
     // A swipe or edit can begin while the network request is in flight.
     if (worksheetScrollInProgress()) {
       schedulePortalRefresh(550);
