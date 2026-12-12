@@ -1376,7 +1376,6 @@ function loadState() {
         });
         stored.dateAutofillDisabled = true;
       }
-      normalizeStateModels(stored);
       localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
       return stored;
     }
