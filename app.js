@@ -487,14 +487,14 @@ function ensureAccountModel(account) {
     if (!bill.dueDay && bill.dueDate) bill.dueDay = String(Number(bill.dueDate.slice(-2)));
     bill.scheduleEnabled = recurringScheduleEnabledFromBill(bill);
     bill.dueDay ||= "";
-    bill.nextDueDate ||= bill.scheduleEnabled ? bill.dueDate || "" : "";
+    bill.nextDueDate ??= bill.dueDate || "";
     bill.paidDueDate ||= "";
     if (bill.scheduleEnabled) bill.monthlyAmount ||= bill.amount || "";
     else {
       bill.dueDay = "";
       bill.monthlyAmount = "";
     }
-    advancePaidRecurringBill(bill);
+    // Never advance or infer a saved date merely by opening the profile.
     delete bill.dueDate;
   });
   account.financialInventory.creditCards.forEach(migratePromoCard);
@@ -638,121 +638,14 @@ function deleteRecurringProfileBill(state, account, index) {
   return true;
 }
 
-function normalizeRestoredRecurringBill(bill = {}, category = bill.category || "other") {
-  const nextDueDate = bill.nextDueDate || bill.dueDate || "";
-  const dueDay = bill.dueDay || (bill.dueDate ? String(Number(bill.dueDate.slice(-2))) : "");
-  const amount = bill.amount || bill.monthlyAmount || "";
-  const scheduleEnabled = recurringScheduleEnabledFromBill(bill, dueDay, bill.monthlyAmount || "");
-  const normalizedDueDay = scheduleEnabled ? dueDay : "";
-  const normalizedMonthlyAmount = scheduleEnabled ? bill.monthlyAmount || amount : "";
-  const restored = {
-    ...blankRecurringBill(category),
-    ...clone(bill),
-    id: bill.id || uid("recurring"),
-    category,
-    name: String(bill.name || "").trim(),
-    amount,
-    nextDueDate,
-    dueDay: normalizedDueDay,
-    monthlyAmount: normalizedMonthlyAmount,
-    scheduleEnabled,
-    paidDueDate: bill.paidDueDate || "",
-  };
-  advancePaidRecurringBill(restored);
-  return restored;
-}
-
-function mergeRecurringBills(existingBills = [], candidateBills = []) {
-  const merged = [];
-  const byKey = new Map();
-  const addOrMerge = (candidate, source = "history") => {
-    const bill = normalizeRestoredRecurringBill(candidate, candidate.category);
-    if (!bill.name) return;
-    bill.__recurringMergeSource = source;
-    const key = recurringBillKey(bill);
-    const existing = byKey.get(key);
-    if (!existing) {
-      byKey.set(key, bill);
-      merged.push(bill);
-      return;
-    }
-    if (existing.__recurringMergeSource === "profile") {
-      existing.scheduleEnabled = recurringScheduleEnabledFromBill(
-        existing,
-        existing.dueDay || "",
-        existing.monthlyAmount || "",
-      );
-      if (!existing.scheduleEnabled) {
-        existing.dueDay = "";
-        existing.monthlyAmount = "";
-      }
-      return;
-    }
-    existing.id ||= bill.id;
-    existing.amount ||= bill.amount;
-    existing.nextDueDate ||= bill.nextDueDate;
-    existing.paidDueDate ||= bill.paidDueDate;
-    existing.lastPaidAt ||= bill.lastPaidAt;
-    if (recurringScheduleExplicitlyDisabled(existing)) {
-      existing.scheduleEnabled = false;
-      existing.dueDay = "";
-      existing.monthlyAmount = "";
-      return;
-    }
-    existing.monthlyAmount ||= bill.monthlyAmount || bill.amount;
-    existing.dueDay ||= bill.dueDay;
-    existing.scheduleEnabled = recurringScheduleEnabledFromBill(
-      existing,
-      existing.dueDay || bill.dueDay || "",
-      existing.monthlyAmount || bill.monthlyAmount || "",
-    );
-  };
-  existingBills.forEach((bill) => addOrMerge(bill, "profile"));
-  candidateBills.forEach((bill) => addOrMerge(bill, "history"));
-  return removePartialNameDuplicates(
-    merged.map(({ __recurringMergeSource, ...bill }) => bill),
-    "name",
-  );
-}
-
-function recurringBillCandidatesFromState(state, account) {
-  const candidates = [];
-  Object.entries(account.carryForward?.bills || {}).forEach(([category, bills]) => {
-    (bills || []).forEach((bill) => {
-      if (bill?.name && !deletedRecurringBill(account, bill, category)) candidates.push(normalizeRestoredRecurringBill(bill, category));
-    });
-  });
-  Object.values(state.forms || {})
-    .filter((form) => form.ownerEmail === account.email)
-    .forEach((form) => {
-      billGroups.forEach(([category]) => {
-        (form.data?.bills?.[category] || []).forEach((bill) => {
-          if (!bill?.name || deletedRecurringBill(account, bill, category)) return;
-          candidates.push(
-            normalizeRestoredRecurringBill(
-              {
-                ...bill,
-                id: bill.profileBillId || bill.id || "",
-                scheduleEnabled: recurringScheduleEnabledFromBill(bill, bill.dueDay || "", bill.monthlyAmount || ""),
-                dueDay: bill.dueDay || "",
-                nextDueDate: bill.nextDueDate || bill.dueDate || "",
-                monthlyAmount: bill.monthlyAmount || bill.amount || "",
-              },
-              category,
-            ),
-          );
-        });
-      });
-    });
-  return candidates;
-}
-
-function restoreRecurringBillsFromHistory(state, account) {
-  const restored = mergeRecurringBills(
-    account.financialInventory?.recurringBills || [],
-    recurringBillCandidatesFromState(state, account),
-  );
-  account.financialInventory.recurringBills = restored;
+function reconcileRecurringBillsWithProfile(state, account) {
+  // An empty saved list is intentional; completed worksheets are history, not an inventory.
+  const inventory = account.financialInventory;
+  inventory.recurringBills = (inventory.recurringBills || []).filter((bill) => !deletedRecurringBillId(account, bill));
+  if (account.carryForward?.bills) {
+    // Legacy carried bill rows must never recreate an active bill or supply dates.
+    account.carryForward.bills = {};
+  }
   removeDeletedRecurringBillsFromDrafts(state, account);
 }
 
@@ -811,7 +704,7 @@ function normalizeStateModels(state) {
   }
   Object.values(state.accounts || {}).forEach((account) => {
     ensureAccountModel(account);
-    restoreRecurringBillsFromHistory(state, account);
+    reconcileRecurringBillsWithProfile(state, account);
     reconcileReportedWithdrawals(state, account);
     if (account.savingsInvestmentAccounts.some((item) => item.type === "savings")) {
       account.carryForward ||= {};
@@ -857,14 +750,17 @@ function normalizeStateModels(state) {
     const owner = state.accounts?.[form.ownerEmail];
     if (form.status === "draft" && owner) {
       billGroups.forEach(([key]) => {
-        const rows = form.data.bills[key];
-        const paidBills = owner.financialInventory.recurringBills.filter((bill) =>
-          bill.category === key && fixedPaymentSchedule(bill) && bill.nextDueDate &&
-          rows.some((row) => row.profileBillId === bill.id && row.dueDate < bill.nextDueDate &&
-            recurringBillIsPaidForDueDate(bill, row.dueDate, row.periodAmount)),
-        );
-        if (paidBills.length) form.data.bills[key] = syncWorksheetBillsWithProfile(rows, paidBills);
+        const profileBills = owner.financialInventory.recurringBills.filter((bill) => bill.category === key);
+        form.data.bills[key] = syncWorksheetBillsWithProfile(form.data.bills[key], profileBills);
       });
+      for (const key of ["creditCards", "debts", "studentLoans"]) {
+        for (const row of form.data[key] || []) {
+          const saved = owner.financialInventory[key].find((item) => (row.id && item.id === row.id) ||
+            (row.account && String(item.account || "").trim().toLowerCase() === String(row.account).trim().toLowerCase()));
+          row.dueDate = saved?.dueDate || "";
+        }
+      }
+      form.data.mortgage.nextDueDate = owner.financialInventory.mortgage.nextDueDate || "";
     }
     if (
       form.status === "draft" &&
@@ -1014,10 +910,7 @@ function paymentPeriodSummary(bill, dueDate, amount = bill.amount) {
 
 function advancePaidRecurringBill(bill, currentAmount = bill.amount || bill.paymentAmount || bill.monthlyAmount) {
   if (!fixedPaymentSchedule(bill)) return;
-  let dueDate = bill.nextDueDate || bill.paidDueDate;
-  // A finalized worksheet may have a corrected due date. Use the paid
-  // installment, not an older profile date or today's payment date.
-  if (bill.category && bill.paidDueDate && (!dueDate || bill.paidDueDate > dueDate)) dueDate = bill.paidDueDate;
+  let dueDate = bill.category ? bill.nextDueDate : bill.nextDueDate || bill.paidDueDate;
   // The current installment can differ from the standard monthly amount.
   while (dueDate && recurringBillIsPaidForDueDate(bill, dueDate, currentAmount)) {
     if (bill.category) {
@@ -1041,6 +934,8 @@ function advancePaidRecurringBill(bill, currentAmount = bill.amount || bill.paym
 
 function recordPeriodPayment(bill, dueDate, amount, sourceId, total = bill.amount) {
   if (!dueDate || currencyValue(amount) <= 0) return;
+  // Only the currently saved recurring installment can advance the profile.
+  if (bill.category && dueDate !== bill.nextDueDate) return;
   bill.paymentHistory ||= [];
   if (bill.paymentHistory.some((payment) => payment.sourceId === sourceId)) return;
   const fixed = fixedPaymentSchedule(bill);
@@ -1088,9 +983,7 @@ function recurringBillToWorksheetBill(bill) {
 
 function recurringBillNextDueDate(bill) {
   if (!bill) return "";
-  if (bill.nextDueDate) return bill.nextDueDate;
-  if (fixedPaymentSchedule(bill) && bill.paidDueDate) return nextPaymentPeriod(bill.paidDueDate, bill.dueDay);
-  return bill.dueDay ? nextMonthlyDueDate(bill.dueDay) : "";
+  return bill.nextDueDate || "";
 }
 
 function recurringBillIsPaidForDueDate(bill, dueDate = recurringBillNextDueDate(bill), periodAmount) {
@@ -1100,6 +993,7 @@ function recurringBillIsPaidForDueDate(bill, dueDate = recurringBillNextDueDate(
 }
 
 function recurringBillDisplayDueDate(bill) {
+  if (bill.category) return bill.nextDueDate || "";
   const dueDate = recurringBillNextDueDate(bill);
   return recurringBillIsPaidForDueDate(bill, dueDate) ? "" : dueDate;
 }
@@ -1129,9 +1023,7 @@ function worksheetBillsFromUpcomingProfile(profileBills = []) {
 }
 
 function syncWorksheetBillsWithProfile(existingBills = [], profileBills = []) {
-  const savedById = new Map(profileBills.filter((bill) => bill.id).map((bill) => [bill.id, bill]));
-  const savedByName = new Map(profileBills.map((bill) => [String(bill.name || "").trim().toLowerCase(), bill]));
-  const profileRows = profileBills
+   const profileRows = profileBills
     .filter(isUpcomingRecurringBill)
     .map((bill) => recurringBillToWorksheetBill(bill));
   const profileById = new Map(profileRows.filter((bill) => bill.profileBillId).map((bill) => [bill.profileBillId, bill]));
@@ -1150,12 +1042,9 @@ function syncWorksheetBillsWithProfile(existingBills = [], profileBills = []) {
       }
       const nameKey = String(bill.name || "").trim().toLowerCase();
       const profileBill = bill.profileBillId ? profileById.get(bill.profileBillId) : profileByName.get(nameKey);
-      if (!profileBill) {
-        const saved = bill.profileBillId ? savedById.get(bill.profileBillId) : savedByName.get(nameKey);
-        if (bill.dueDate && recurringBillIsPaidForDueDate(saved, bill.dueDate, bill.periodAmount)) return null;
-        if (nameKey) usedNames.add(nameKey);
-        return clone(bill);
-      }
+      // Do not retain unsaved, deleted, paid or out-of-window historical bill rows.
+      if (!profileBill) return null;
+      if ((profileBill.profileBillId && usedProfileIds.has(profileBill.profileBillId)) || usedNames.has(nameKey)) return null;
       if (profileBill.profileBillId) usedProfileIds.add(profileBill.profileBillId);
       usedNames.add(String(profileBill.name || "").trim().toLowerCase());
       return {
@@ -1273,14 +1162,9 @@ function saveFinancialProfileMutation(account) {
 function blankForm(owner, carryForward = owner.carryForward || {}, assignedPerson = "account_holder") {
   ensureFinancialInventory(owner);
   const inventory = owner.financialInventory;
-  const sourceCards = carryForward.creditCards?.length
-    ? carryForward.creditCards
-    : inventory.creditCards;
-  const sourceDebts = carryForward.debts?.length ? carryForward.debts : inventory.debts;
-  const mortgageSource = {
-    ...(carryForward.mortgage || {}),
-    ...(inventory.mortgage || {}),
-  };
+  const sourceCards = inventory.creditCards;
+  const sourceDebts = inventory.debts;
+  const mortgageSource = { ...(inventory.mortgage || {}) };
   const now = new Date().toISOString();
   const readableDate = new Intl.DateTimeFormat("en-US", {
     month: "long",
@@ -1409,33 +1293,8 @@ function loadState() {
         account.coachRequestStatus ||= null;
         account.carryForward ||= {};
         ensureAccountModel(account);
-        if (
-          !account.financialInventory.creditCards.length &&
-          account.carryForward.creditCards?.length
-        ) {
-          account.financialInventory.creditCards = clone(account.carryForward.creditCards);
-          account.financialInventory.creditCards.forEach(migratePromoCard);
-        }
-        if (!account.financialInventory.debts.length && account.carryForward.debts?.length) {
-          account.financialInventory.debts = clone(account.carryForward.debts);
-        }
-        if (
-          !account.financialInventory.recurringBills.length &&
-          account.carryForward.bills
-        ) {
-          account.financialInventory.recurringBills = Object.entries(
-            account.carryForward.bills,
-          ).flatMap(([category, bills]) =>
-            bills.filter((bill) => !deletedRecurringBill(account, bill, category)).map((bill) => ({
-              ...blankRecurringBill(category),
-              ...clone(bill),
-              category,
-              scheduleEnabled: recurringScheduleEnabledFromBill(bill, bill.dueDay || "", bill.monthlyAmount || ""),
-              dueDay: bill.dueDate ? String(Number(bill.dueDate.slice(-2))) : bill.dueDay || "",
-              monthlyAmount: bill.monthlyAmount || bill.amount || "",
-            })),
-          );
-        }
+        // Do not recreate financial profile entries from historical carry-forward data.
+        // Recurring bills are never recovered from carry-forward rows.
       });
       if (stored.accounts["alex@fitdemo.com"] && stored.accounts["coach@fitdemo.com"]) {
         stored.accounts["alex@fitdemo.com"].coachEmail ||= "coach@fitdemo.com";
@@ -1815,7 +1674,7 @@ function syncRecurringBillScheduleState(bill, changedField = "") {
     bill.monthlyAmount = "";
     return;
   }
-  if (bill.dueDay && (!bill.nextDueDate || changedField === "dueDay")) bill.nextDueDate = nextMonthlyDueDate(bill.dueDay);
+  if (bill.dueDay && changedField === "dueDay") bill.nextDueDate = nextMonthlyDueDate(bill.dueDay);
   if (bill.scheduleEnabled && bill.monthlyAmount && changedField !== "amount") {
     bill.amount = bill.monthlyAmount;
   }
@@ -5548,7 +5407,7 @@ function billGroup(form, key, label, readOnly, isCoachReview) {
                   <div class="bill-selector-wrap"><input class="table-input" data-bill-suggestion="${key}.${index}" data-path="bills.${key}.${index}.name" value="${escapeHtml(row.name)}" placeholder="Choose or enter bill" ${readOnly ? "disabled" : ""}>${readOnly ? "" : `<button class="bill-selector-button" type="button" data-open-bill-selector aria-label="Choose a saved bill" title="Choose a saved bill">⌄</button>`}</div>
                   ${isCoachReview ? "" : `<div class="member-suggestion-inline"><span>Your suggestion</span>${memberSuggestionControl(`bills.${key}.${index}.memberSuggestion`, row.memberSuggestion, canSuggest)}${row.coachDecision ? `<small>Coach plan: ${paymentTimingLabel(row.coachDecision, "Not reviewed")}</small>` : ""}</div>`}
                 </td>
-                <td data-mobile-label="Due date"><input class="table-input" type="date" data-current-calendar data-path="bills.${key}.${index}.dueDate" value="${row.dueDate}" ${readOnly ? "disabled" : ""}></td>
+                <td data-mobile-label="Due date"><input class="table-input" type="date" data-current-calendar data-path="bills.${key}.${index}.dueDate" value="${row.dueDate}" ${readOnly || row.profileBillId ? "disabled" : ""}></td>
                 <td data-mobile-label="This check’s payment"><div class="money-input-wrap"><input class="table-input" type="text" inputmode="decimal" data-currency-input data-path="bills.${key}.${index}.amount" value="${moneyInputValue(row.amount)}" placeholder="0.00" ${readOnly ? "disabled" : ""}></div><small data-bill-progress="${key}.${index}">${billPaymentProgress(row)}</small></td>
                 ${isCoachReview ? `<td data-mobile-label="Coach plan">${billDecisionControl(`bills.${key}.${index}.coachDecision`, row.coachDecision, true, row.memberSuggestion, `bills.${key}.${index}`)}</td>` : ""}
                 <td class="mobile-row-action">${readOnly ? "" : `<button class="icon-btn danger" type="button" title="Remove row" aria-label="Remove row" data-remove-row="bills.${key}.${index}">×</button>`}</td>
@@ -6997,11 +6856,11 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
   for (const row of paymentRows) {
     if (!shouldPayThisCheck(row)) continue;
     const saved = member.financialInventory.recurringBills.find((bill) => bill.id === row.profileBillId);
-    if (!saved) continue;
-    if (currencyValue(row.amount) > 0 && !row.dueDate) {
-      showToast(`${row.name}: enter a due date so this payment can be tracked.`);
+    if (currencyValue(row.amount) > 0 && (!saved || !saved.nextDueDate || row.dueDate !== saved.nextDueDate)) {
+      showToast(`${row.name}: use the current saved financial profile bill and due date before finalizing.`);
       return;
     }
+    if (!saved) continue;
     const periodKey = `${saved.id}:${row.dueDate}`;
     const totalPayment = currencyValue((paymentsByPeriod.get(periodKey) || 0) + currencyValue(row.amount));
     paymentsByPeriod.set(periodKey, totalPayment);
@@ -7010,7 +6869,8 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
       return;
     }
   }
-  if (form.data.housingPaymentType === "mortgage" && calc.mortgageContribution > 0 && !form.data.mortgage.nextDueDate) {
+  if (form.data.housingPaymentType === "mortgage" && calc.mortgageContribution > 0 &&
+      (!member.financialInventory.mortgage.nextDueDate || form.data.mortgage.nextDueDate !== member.financialInventory.mortgage.nextDueDate)) {
     showToast("Enter a mortgage due date so this payment can be tracked.");
     return;
   }
@@ -7083,53 +6943,31 @@ async function completeWorksheet(formId, coachNotes = "", actionSteps = "") {
   };
   const existingRecurringBills = member.financialInventory.recurringBills || [];
   applySavingsRollovers(member, form);
-  const worksheetRecurringBills = billGroups.flatMap(([key]) =>
-    form.data.bills[key]
-      .filter((bill) => bill.name && !deletedRecurringBill(member, bill, key, true))
-      .map((bill) => {
-        const previousBill = existingRecurringBills.find(
-          (item) =>
-            (bill.profileBillId ? item.id === bill.profileBillId : item.category === key &&
-            String(item.name || "").trim().toLowerCase() === String(bill.name || "").trim().toLowerCase()),
-        );
-        if (previousBill) {
-          recordPeriodPayment(previousBill, bill.dueDate, shouldPayThisCheck(bill) ? bill.amount : 0,
-            `${form.id}:${bill.id}`, bill.periodAmount ?? previousBill.amount);
-          return previousBill;
-        }
-        const billWasPaidThisCheck = shouldPayThisCheck(bill);
-        const previousScheduleDisabled = recurringScheduleExplicitlyDisabled(previousBill);
-        const scheduleEnabled = previousScheduleDisabled
-          ? false
-          : recurringScheduleEnabledFromBill(
-              bill,
-              previousBill?.dueDay || bill.dueDay || "",
-              previousBill?.monthlyAmount || bill.monthlyAmount || "",
-            );
-        return normalizeRestoredRecurringBill(
-          {
-            ...bill,
-            id: bill.profileBillId || bill.id || previousBill?.id || "",
-            scheduleEnabled,
-            dueDay: scheduleEnabled ? previousBill?.dueDay || bill.dueDay || "" : "",
-            nextDueDate: billWasPaidThisCheck ? "" : previousBill?.nextDueDate || bill.dueDate || "",
-            paidDueDate: billWasPaidThisCheck ? bill.dueDate || previousBill?.paidDueDate || "" : previousBill?.paidDueDate || "",
-            monthlyAmount: scheduleEnabled ? previousBill?.monthlyAmount || bill.monthlyAmount || bill.amount || "" : "",
-          },
-          key,
-        );
-      }),
-  );
-  member.financialInventory.recurringBills = mergeRecurringBills(existingRecurringBills, worksheetRecurringBills);
-  member.financialInventory.creditCards = clone(member.carryForward.creditCards);
+  // A worksheet records payments against saved bills only; it cannot recreate a bill or change its date.
+  billGroups.forEach(([key]) => {
+    (form.data.bills[key] || []).forEach((row) => {
+      if (!shouldPayThisCheck(row) || deletedRecurringBill(member, row, key, true)) return;
+      const saved = existingRecurringBills.find((bill) => bill.id === row.profileBillId);
+      if (!saved || row.dueDate !== saved.nextDueDate) return;
+      recordPeriodPayment(saved, saved.nextDueDate, row.amount, `${form.id}:${row.id}`, row.periodAmount ?? saved.amount);
+    });
+  });
+  member.financialInventory.recurringBills = existingRecurringBills;
+  member.carryForward.bills = {};
+  const preserveSavedDates = (rows, savedRows) => rows.map((row) => {
+    const saved = savedRows.find((item) => (row.id && item.id === row.id) ||
+      String(item.account || "").trim().toLowerCase() === String(row.account || "").trim().toLowerCase());
+    return { ...row, dueDate: saved?.dueDate || "" };
+  });
+  member.financialInventory.creditCards = preserveSavedDates(member.carryForward.creditCards, member.financialInventory.creditCards);
   member.financialInventory.creditCards.forEach((card, index) => {
     if (currencyValue(worksheetCards[index].totalBalance) > 0) notifyCreditCardPayoff(member, card);
   });
-  member.financialInventory.debts = clone(member.carryForward.debts || []);
-  member.financialInventory.studentLoans = clone(member.carryForward.studentLoans || []);
+  member.financialInventory.debts = preserveSavedDates(member.carryForward.debts || [], member.financialInventory.debts);
+  member.financialInventory.studentLoans = preserveSavedDates(member.carryForward.studentLoans || [], member.financialInventory.studentLoans);
   const savedMortgage = member.financialInventory.mortgage;
   if (form.data.housingPaymentType === "mortgage") {
-    recordPeriodPayment(savedMortgage, form.data.mortgage.nextDueDate, calc.mortgageContribution,
+    recordPeriodPayment(savedMortgage, savedMortgage.nextDueDate, calc.mortgageContribution,
       `${form.id}:mortgage`, form.data.mortgage.periodAmount ?? savedMortgage.paymentAmount);
     savedMortgage.currentBalance = member.carryForward.mortgage.currentBalance;
     member.carryForward.mortgage = clone(savedMortgage);

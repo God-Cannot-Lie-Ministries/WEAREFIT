@@ -157,7 +157,15 @@
     rows.forEach((row) => {
       const state = row.state || {};
       Object.entries(state.accounts || {}).forEach(([email, account]) => {
-        merged.accounts[email] = mergeAccountRecords(merged.accounts[email], account);
+        const prior = merged.accounts[email];
+        const combined = mergeAccountRecords(prior, account);
+        // The owner row is authoritative, including an intentionally empty financial inventory.
+        if (normalizeEmail(row.owner_email) === normalizeEmail(email)) {
+          merged.accounts[email] = { ...combined, financialInventory: account.financialInventory };
+        } else {
+          if (prior && Object.hasOwn(prior, "financialInventory")) combined.financialInventory = prior.financialInventory;
+          merged.accounts[email] = combined;
+        }
       });
       Object.assign(merged.forms, state.forms || {});
       if (state.milestoneResetVersion) merged.milestoneResetVersion = state.milestoneResetVersion;
