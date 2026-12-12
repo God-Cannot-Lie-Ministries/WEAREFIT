@@ -262,10 +262,37 @@ function uid(prefix = "id") {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function todayValue() {
-  const now = new Date();
-  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
-  return local.toISOString().slice(0, 10);
+// Calendar dates follow the device time zone; stored event instants remain UTC.
+function todayValue(now = new Date()) {
+  return dateValueFromLocal(now);
+}
+
+function localCalendarDate(value) {
+  if (!value) return "";
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const instant = new Date(value);
+  return Number.isNaN(instant.getTime()) ? "" : dateValueFromLocal(instant);
+}
+
+function localTimeZone() {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "Local time";
+}
+
+function localClockLabel(now = new Date()) {
+  return new Intl.DateTimeFormat("en-US", {
+    weekday: "short", month: "short", day: "numeric", year: "numeric",
+    hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  }).format(now);
+}
+
+function localCalendarKey(now = new Date()) {
+  return `${todayValue(now)}|${localTimeZone()}|${now.getTimezoneOffset()}`;
+}
+
+// Use UTC only as an arithmetic coordinate for date-only values, not as the user's date.
+function calendarDayDifference(value, start = todayValue()) {
+  if (!value || !start) return NaN;
+  return (Date.parse(`${value}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86400000;
 }
 
 function blankBill() {
@@ -497,7 +524,7 @@ function ensureAccountModel(account) {
   account.paystubs ||= [];
   account.paystubs.forEach((paystub) => {
     paystub.submittedAt ||= paystub.uploadedAt || new Date().toISOString();
-    paystub.archiveDate ||= paystub.submittedAt.slice(0, 10);
+    paystub.archiveDate ||= localCalendarDate(paystub.submittedAt);
   });
   account.savingsInvestmentAccounts ||= [];
   account.savingsInvestmentAccounts.forEach((assetAccount) => {
@@ -570,7 +597,7 @@ function reconcileReportedWithdrawals(state, account) {
     const currentBalance = currencyValue(savingsAccount.balance);
     if (!withdrawal.profileApplied && hasPreviousBalance && currentBalance === previousBalance) {
       savingsAccount.balance = String(reportedNewBalance);
-      savingsAccount.updatedAt = String(withdrawal.createdAt || todayValue()).slice(0, 10);
+      savingsAccount.updatedAt = localCalendarDate(withdrawal.createdAt) || todayValue();
     }
     if (currencyValue(savingsAccount.balance) === reportedNewBalance) {
       withdrawal.profileApplied = true;
@@ -579,7 +606,7 @@ function reconcileReportedWithdrawals(state, account) {
           id: uid("balance"),
           withdrawalId: withdrawal.id,
           balance: String(reportedNewBalance),
-          date: String(withdrawal.createdAt || todayValue()).slice(0, 10),
+          date: localCalendarDate(withdrawal.createdAt) || todayValue(),
           recordedAt: withdrawal.createdAt || new Date().toISOString(),
         });
       }
@@ -906,10 +933,8 @@ function nextMonthlyDueDate(dueDay, fromDate = new Date()) {
 
 function isDateWithinNextDays(value, days) {
   if (!value) return false;
-  const start = new Date(`${todayValue()}T00:00:00`);
-  const end = addDays(start, days);
-  const dueDate = new Date(`${value}T12:00:00`);
-  return dueDate >= start && dueDate <= end;
+  const difference = calendarDayDifference(value);
+  return difference >= 0 && difference <= days;
 }
 
 function isDateWithinNextMonth(value) {
@@ -2540,7 +2565,7 @@ function sendSessionCompletedEmail(form, sessionReview) {
     memberEmail: form.ownerEmail,
     relatedSessionId: sessionReview.id,
     relatedDocumentId: form.id,
-    sessionDate: dateLabel((sessionReview.sessionDate || sessionReview.createdAt || new Date().toISOString()).slice(0, 10)),
+    sessionDate: dateLabel(localCalendarDate(sessionReview.sessionDate || sessionReview.createdAt) || todayValue()),
   });
 }
 
@@ -2996,6 +3021,7 @@ function shell(content, options = {}) {
             <p class="fit-kicker">F.I.T. Financial Integrity Training</p>
             <h1>${escapeHtml(pageTitle)}</h1>
             <p>${escapeHtml(pageSubtitle)}</p>
+            <p data-local-clock title="${escapeHtml(localTimeZone())}">${escapeHtml(localClockLabel())}</p>
           </div>
           <div class="button-row topbar-actions">
             ${topActions}
@@ -3024,9 +3050,7 @@ function daysUntilLabel(value) {
 }
 
 function daysUntilDateValue(value) {
-  const today = new Date(`${todayValue()}T00:00:00`);
-  const dueDate = new Date(`${value}T00:00:00`);
-  return Math.round((dueDate - today) / 86400000);
+  return calendarDayDifference(value);
 }
 
 function dueUrgencyClass(value) {
@@ -3528,6 +3552,30 @@ function assetAccountCard(assetAccount, index, canRecordWithdrawal) {
   `;
 }
 
+function currentMonthAssetComparison(histories, asOf = todayValue()) {
+  const month = asOf.slice(0, 7);
+  const firstDay = `${month}-01`;
+  const priorDay = dateValueFromLocal(addDays(new Date(`${firstDay}T12:00:00`), -1));
+  const priorMonth = priorDay.slice(0, 7);
+  let updates = 0;
+  const changes = histories.flatMap(({ entries }) => {
+    const eligible = entries.filter((entry) => entry.date <= asOf);
+    const current = eligible.filter((entry) => entry.date.startsWith(month));
+    updates += current.length;
+    if (!current.length) return [];
+    const prior = eligible.findLast((entry) => entry.date.startsWith(priorMonth));
+    const baseline = prior || current[0];
+    const last = current.at(-1);
+    if (baseline === last) return [];
+    return [Math.round(Number(last.balance) * 100) - Math.round(Number(baseline.balance) * 100)];
+  });
+  const combinedChange = changes.reduce((sum, change) => sum + change, 0) / 100;
+  const changeClass = combinedChange > 0 ? "positive" : combinedChange < 0 ? "negative" : "neutral";
+  const changeLabel = !updates ? "No balance updates this month" : !changes.length ? "No comparable balances" :
+    combinedChange === 0 ? "No change" : `${combinedChange > 0 ? "+" : "−"}${money(Math.abs(combinedChange))}`;
+  return { month, combinedChange, changeClass, changeLabel };
+}
+
 function assetHistoryChart(accounts) {
   const histories = accounts.map((account) => ({
     account,
@@ -3594,28 +3642,12 @@ function assetHistoryChart(accounts) {
   const pointsFor = (values) => pointArrayFor(values).map(({ x, y }) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
   const combined = series.at(-1);
   const latestDate = dates.at(-1);
-  const latestMonth = latestDate.slice(0, 7);
-  const priorMonthEnd = new Date(`${latestMonth}-01T00:00:00Z`);
-  priorMonthEnd.setUTCDate(0);
-  const priorMonth = priorMonthEnd.toISOString().slice(0, 7);
-  const monthlyChanges = histories.flatMap(({ entries }) => {
-    const firstIndex = entries.findIndex((entry) => entry.date.startsWith(latestMonth));
-    if (firstIndex < 0) return [];
-    const first = entries[firstIndex];
-    const last = entries.at(-1);
-    const prior = entries[firstIndex - 1];
-    const baseline = prior?.date.startsWith(priorMonth) ? prior : first;
-    if (baseline === last) return [];
-    return [Math.round(Number(last.balance) * 100) - Math.round(Number(baseline.balance) * 100)];
-  });
-  const combinedChange = monthlyChanges.reduce((sum, change) => sum + change, 0) / 100;
-  const changeClass = combinedChange > 0 ? "positive" : combinedChange < 0 ? "negative" : "neutral";
-  const changeLabel = !monthlyChanges.length ? "No comparable balances" : combinedChange === 0 ? "No change" : `${combinedChange > 0 ? "+" : "−"}${money(Math.abs(combinedChange))}`;
+  const { month, changeClass, changeLabel } = currentMonthAssetComparison(histories);
   const combinedAreaPoints = [`${padLeft},${yFor(0)}`, pointsFor(combined.values), `${width - padRight},${yFor(0)}`].join(" ");
   return `
     <div class="asset-chart-header">
       <div><span>Portfolio trend</span><strong>${money(combined.values.at(-1))}</strong></div>
-      <div class="asset-chart-change ${changeClass}"><span>${monthYearLabel(latestDate)}</span><strong>${changeLabel}</strong></div>
+      <div class="asset-chart-change ${changeClass}"><span>${monthYearLabel(`${month}-01`)}</span><strong>${changeLabel}</strong><small>Last recorded: ${dateLabel(latestDate)}</small></div>
     </div>
     <div class="chart-legend" aria-label="Chart series controls">${series.map((item) => `
       <button type="button" data-chart-toggle="${item.id}" aria-pressed="true" title="Show or hide ${escapeHtml(item.name)}">
@@ -4065,7 +4097,7 @@ function parseBillDocumentDateValue(rawDate) {
       parsed = new Date(currentYear + 1, month, day, 12, 0, 0, 0);
     }
   } else {
-    parsed = new Date(cleaned);
+    parsed = /^\d{4}-\d{2}-\d{2}$/.test(cleaned) ? new Date(`${cleaned}T12:00:00`) : new Date(cleaned);
   }
   if (!parsed || Number.isNaN(parsed.getTime())) return "";
   const today = new Date(`${todayValue()}T00:00:00`);
@@ -4931,7 +4963,7 @@ function sessionReviewCard(session, viewer) {
   return `
     <article class="session-review-card">
       <div class="session-review-top">
-        <div><p class="document-label">Completed F.I.T. session</p><h3>${dateLabel(session.sessionDate.slice(0, 10))}</h3><p>${session.coachName ? `${escapeHtml(session.coachName)} with ` : ""}${escapeHtml(session.memberName)}</p></div>
+        <div><p class="document-label">Completed F.I.T. session</p><h3>${dateLabel(localCalendarDate(session.sessionDate))}</h3><p>${session.coachName ? `${escapeHtml(session.coachName)} with ` : ""}${escapeHtml(session.memberName)}</p></div>
         <div class="button-row"><button class="btn btn-secondary btn-small" type="button" data-print-form="${session.formId}">Open summary PDF</button><span class="badge green">${session.archivedAt ? "Archived" : "Review ready"}</span></div>
       </div>
       <section class="ai-review">
@@ -7065,7 +7097,7 @@ function printWorksheetSummary(formId) {
     <style>
       @page{size:letter;margin:.55in}*{box-sizing:border-box}html,body{background:#fff!important}body{margin:0;color:#17233a;font:10.5pt Arial,sans-serif;line-height:1.42;-webkit-print-color-adjust:exact;print-color-adjust:exact}h1,h2,h3{color:#0d2859;margin:0}h1{font-size:21pt}h2{margin:18px 0 8px;border-bottom:2px solid #c99a27;padding-bottom:5px;font-size:14pt}.header{display:flex;justify-content:space-between;gap:20px;border-bottom:4px solid #0d2859;padding-bottom:14px}.brand{color:#a87913;font-weight:800;letter-spacing:.08em}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.fact{border:1px solid #d8dee8;background:#fff;padding:8px;break-inside:avoid}.fact span{display:block;color:#68758a;font-size:7.5pt;font-weight:700;text-transform:uppercase}.fact strong{display:block;margin-top:3px;font-size:10.5pt}.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}.three{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.section{break-inside:avoid}.section ul{margin:0;padding-left:18px}.note{border-left:4px solid #c99a27;background:#f7f4ec;padding:9px;white-space:pre-wrap}.footer{margin-top:22px;border-top:1px solid #d8dee8;padding-top:8px;color:#68758a;font-size:8pt}@media print{html,body{background:#fff!important}button{display:none}}
     </style></head><body>
-    <header class="header"><div><div class="brand">F.I.T. FINANCIAL INTEGRITY TRAINING</div><h1>Session Summary</h1><p>${escapeHtml(form.title)}</p></div><div><strong>Prepared</strong><br>${escapeHtml(dateLabel((latestSession?.sessionDate || form.updatedAt || form.createdAt).slice(0,10)))}</div></header>
+    <header class="header"><div><div class="brand">F.I.T. FINANCIAL INTEGRITY TRAINING</div><h1>Session Summary</h1><p>${escapeHtml(form.title)}</p></div><div><strong>Prepared</strong><br>${escapeHtml(dateLabel(localCalendarDate(latestSession?.sessionDate || form.updatedAt || form.createdAt)))}</div></header>
     <h2>Paycheck details</h2><div class="grid">
       <div class="fact"><span>Name</span><strong>${escapeHtml(form.assignedName || member.name)}</strong></div>
       <div class="fact"><span>Check date</span><strong>${escapeHtml(dateLabel(form.data.overview.checkDate))}</strong></div>
@@ -9089,7 +9121,14 @@ document.addEventListener("change", async (event) => {
   if (assetInput) {
     const account = currentAccount();
     const [index, field] = assetInput.dataset.assetPath.split(".");
-    account.savingsInvestmentAccounts[Number(index)][field] = currencyInputStorageValue(assetInput);
+    const asset = account.savingsInvestmentAccounts[Number(index)];
+    if (!asset) return;
+    const value = currencyInputStorageValue(assetInput);
+    if (field === "balance" && value !== "" &&
+        (asset.balance === "" || currencyValue(asset.balance) !== currencyValue(value))) {
+      asset.updatedAt = todayValue();
+    }
+    asset[field] = value;
     if (field === "balance" || field === "updatedAt") saveAssetHistoryEntry(account, index);
     saveFinancialProfileMutation(account);
     if (field === "balance" || field === "updatedAt") renderProfile();
@@ -9481,9 +9520,36 @@ document.addEventListener("pointerdown", beginCalculatorDrag);
 document.addEventListener("pointermove", moveCalculator);
 document.addEventListener("pointerup", handleCalculatorPointerEnd);
 document.addEventListener("pointercancel", handleCalculatorPointerEnd);
+// Recheck the calendar even while a tab remains open overnight or the device travels.
+let renderedCalendarKey = localCalendarKey();
+function refreshLocalCalendar() {
+  const clock = document.querySelector("[data-local-clock]");
+  if (clock) {
+    clock.textContent = localClockLabel();
+    clock.title = localTimeZone();
+  }
+  const key = localCalendarKey();
+  if (key === renderedCalendarKey || !currentAccount()) return;
+  if (document.visibilityState !== "visible" || document.querySelector(".modal-backdrop") ||
+      document.activeElement?.matches("input, textarea, select") ||
+      worksheetScrollInProgress() || calculatorDragState || Date.now() - lastLocalSaveAt < 1500) return;
+  renderedCalendarKey = key;
+  document.querySelectorAll("input[data-future-date-validation]").forEach((input) => { input.min = todayValue(); });
+  if (activeView === "profile") {
+    const chart = document.querySelector(".asset-chart-wrap");
+    if (chart) chart.innerHTML = assetHistoryChart(currentAccount().savingsInvestmentAccounts || []);
+  } else if (activeView === "upcoming-bills" || activeView === "dashboard" || activeView === "sessions") {
+    const top = window.scrollY;
+    render();
+    window.scrollTo({ top, behavior: "instant" });
+  }
+  schedulePortalRefresh(0);
+}
+
 setInterval(() => {
   checkInactivityLogout();
   validateCurrentAccount();
+  refreshLocalCalendar();
 }, 15 * 1000);
 setInterval(() => {
   schedulePortalRefresh(0);
@@ -9492,6 +9558,7 @@ setInterval(() => {
   document.addEventListener(eventName, recordUserActivity, { passive: true });
 });
 window.addEventListener("focus", () => {
+  refreshLocalCalendar();
   checkInactivityLogout();
   if (currentAccount()) recordUserActivity();
   validateCurrentAccount();
@@ -9510,6 +9577,7 @@ window.addEventListener("online", () => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
+    refreshLocalCalendar();
     checkInactivityLogout();
     validateCurrentAccount();
     schedulePortalRefresh(300);
