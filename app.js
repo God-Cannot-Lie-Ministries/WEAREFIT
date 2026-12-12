@@ -154,8 +154,37 @@ function normalizeEmail(value) {
 function portalContentSignature(state) {
   return JSON.stringify(state, (key, value) => {
     if (["dataUrl", "lastActiveAt", "sessionEmail", "coachPhotoCheckedAt"].includes(key)) return undefined;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return Object.fromEntries(Object.keys(value).sort().map((name) => [name, value[name]]));
+    }
     return value;
   });
+}
+
+// Other worksheets, notifications and presence changes must not rebuild the open editor.
+function activeWorksheetContentSignature(state, formId, email) {
+  const form = state.forms?.[formId];
+  return portalContentSignature({
+    form,
+    viewer: state.accounts?.[email],
+    owner: state.accounts?.[form?.ownerEmail],
+  });
+}
+
+function stableWorksheetRowId(scope, kind, key) {
+  return `fit-row:${encodeURIComponent(scope)}:${kind}:${encodeURIComponent(key)}`;
+}
+
+function padWorksheetBills(rows, scope, minimum = 3) {
+  const used = new Set(rows.map((row) => row.id));
+  let index = 0;
+  while (rows.length < minimum) {
+    let id;
+    do { id = stableWorksheetRowId(scope, "blank", String(index++)); } while (used.has(id));
+    used.add(id);
+    rows.push({ ...blankBill(), id });
+  }
+  return rows;
 }
 
 function stabilizeMediaUrls(currentState, nextState) {
@@ -607,16 +636,16 @@ function deletedRecurringBill(account, bill, category = bill.category || "other"
     !deletedRecurringBillId(account, active) &&
     (bill.profileBillId ? active.id === bill.profileBillId : recurringBillKey(active) === key));
 }
-function removeDeletedRecurringBillsFromDrafts(state, account) {
+function removeDeletedRecurringBillsFromDrafts(state, account, markUpdated = true) {
   Object.values(state.forms || {}).filter((form) => form.ownerEmail === account.email && form.status === "draft").forEach((form) => {
     billGroups.forEach(([category]) => {
       const rows = form.data?.bills?.[category];
       if (!rows) return;
       const remaining = rows.filter((bill) => !deletedRecurringBill(account, bill, category, true));
       if (remaining.length === rows.length) return;
-      while (remaining.length < 3) remaining.push(blankBill());
+      padWorksheetBills(remaining, `${form.id}:${category}`);
       form.data.bills[category] = remaining;
-      form.updatedAt = new Date().toISOString();
+      if (markUpdated) form.updatedAt = new Date().toISOString();
     });
   });
 }
@@ -647,7 +676,7 @@ function reconcileRecurringBillsWithProfile(state, account) {
     // Legacy carried bill rows must never recreate an active bill or supply dates.
     account.carryForward.bills = {};
   }
-  removeDeletedRecurringBillsFromDrafts(state, account);
+  removeDeletedRecurringBillsFromDrafts(state, account, false);
 }
 
 function normalizeStateModels(state) {
@@ -725,15 +754,19 @@ function normalizeStateModels(state) {
     form.data.bills ||= {};
     billGroups.forEach(([key]) => {
       form.data.bills[key] = removePartialNameDuplicates(form.data.bills[key] || [], "name");
-      while (form.data.bills[key].length < 3) form.data.bills[key].push(blankBill());
+      const scope = `${form.id}:${key}`;
+      form.data.bills[key].forEach((row, index) => {
+        row.id ||= stableWorksheetRowId(scope, "legacy", String(index));
+      });
+      padWorksheetBills(form.data.bills[key], scope);
     });
-    form.data.creditCards = removePartialNameDuplicates(form.data.creditCards || [], "account").map((card) => {
-      const migrated = { ...blankCreditCard(), ...card };
+    form.data.creditCards = removePartialNameDuplicates(form.data.creditCards || [], "account").map((card, index) => {
+      const migrated = { ...blankCreditCard(), ...card, id: card.id || stableWorksheetRowId(form.id, "card", String(index)) };
       migratePromoCard(migrated);
       return migrated;
     });
-    form.data.debts = removePartialNameDuplicates(form.data.debts || [], "account").map((debt) => ({ ...blankDebt(), ...debt }));
-    form.data.studentLoans = removePartialNameDuplicates(form.data.studentLoans || [], "account").map((loan) => ({ ...blankStudentLoan(), ...loan }));
+    form.data.debts = removePartialNameDuplicates(form.data.debts || [], "account").map((debt, index) => ({ ...blankDebt(), ...debt, id: debt.id || stableWorksheetRowId(form.id, "debt", String(index)) }));
+    form.data.studentLoans = removePartialNameDuplicates(form.data.studentLoans || [], "account").map((loan, index) => ({ ...blankStudentLoan(), ...loan, id: loan.id || stableWorksheetRowId(form.id, "loan", String(index)) }));
     form.data.mortgage = { totalAmount: "", interestRate: "", currentBalance: "", paymentAmount: "", nextDueDate: "", mustPayBy: "", remainingBefore: "", contribution: "", memberSuggestion: "", coachDecision: "", ...(form.data.mortgage || {}) };
     form.data.housingPaymentType ||= "mortgage";
     form.data.calculatorHistory ||= [];
@@ -745,14 +778,14 @@ function normalizeStateModels(state) {
     form.data.calculatorHistoryOpen ||= false;
     form.data.allocations = (form.data.allocations || [])
       .filter((item) => rolloverTypes.includes(item.type))
-      .map((item) => ({ id: uid("allocation"), type: "", account: "", amount: "", memberSuggestion: "", coachDecision: "", ...item }));
-    form.data.variableSpending = (form.data.variableSpending || []).map((item) => ({ ...blankVariable(), ...item }));
+      .map((item, index) => ({ type: "", account: "", amount: "", memberSuggestion: "", coachDecision: "", ...item, id: item.id || stableWorksheetRowId(form.id, "allocation", String(index)) }));
+    form.data.variableSpending = (form.data.variableSpending || []).map((item, index) => ({ ...blankVariable(), ...item, id: item.id || stableWorksheetRowId(form.id, "variable", String(index)) }));
     form.data.savings = { goal: "", current: "", contribution: "", memberSuggestion: "", coachDecision: "", ...(form.data.savings || {}) };
     const owner = state.accounts?.[form.ownerEmail];
     if (form.status === "draft" && owner) {
       billGroups.forEach(([key]) => {
         const profileBills = owner.financialInventory.recurringBills.filter((bill) => bill.category === key);
-        form.data.bills[key] = syncWorksheetBillsWithProfile(form.data.bills[key], profileBills);
+        form.data.bills[key] = syncWorksheetBillsWithProfile(form.data.bills[key], profileBills, `${form.id}:${key}`);
       });
       for (const key of ["creditCards", "debts", "studentLoans"]) {
         for (const row of form.data[key] || []) {
@@ -1023,10 +1056,14 @@ function worksheetBillsFromUpcomingProfile(profileBills = []) {
   return rows;
 }
 
-function syncWorksheetBillsWithProfile(existingBills = [], profileBills = []) {
-   const profileRows = profileBills
+function syncWorksheetBillsWithProfile(existingBills = [], profileBills = [], scope = "") {
+  const profileRows = profileBills
     .filter(isUpcomingRecurringBill)
-    .map((bill) => recurringBillToWorksheetBill(bill));
+    .map((bill) => {
+      const row = recurringBillToWorksheetBill(bill);
+      if (scope) row.id = stableWorksheetRowId(scope, "profile", bill.id || recurringBillKey(bill));
+      return row;
+    });
   const profileById = new Map(profileRows.filter((bill) => bill.profileBillId).map((bill) => [bill.profileBillId, bill]));
   const profileByName = new Map(
     profileRows.map((bill) => [String(bill.name).trim().toLowerCase(), bill]),
@@ -1075,6 +1112,7 @@ function syncWorksheetBillsWithProfile(existingBills = [], profileBills = []) {
     usedNames.add(nameKey);
   });
   synced.push(...emptyRows);
+  if (scope) return padWorksheetBills(synced, scope);
   while (synced.length < 3) synced.push(blankBill());
   return synced;
 }
@@ -5194,7 +5232,7 @@ function syncSectionNavigation() {
         if (clip) section.style.setProperty("--section-clip-top", clip);
         else section.style.removeProperty("--section-clip-top");
       }
-      if (link !== active?.link) link.removeAttribute("aria-current");
+      if (link !== active?.link && link.hasAttribute("aria-current")) link.removeAttribute("aria-current");
     }
     if (!active || active.link.hasAttribute("aria-current")) return;
     active.link.setAttribute("aria-current", "location");
@@ -5258,21 +5296,21 @@ window.addEventListener("scroll", (event) => {
 window.addEventListener("touchmove", noteWorksheetScroll, { passive: true });
 window.addEventListener("wheel", noteWorksheetScroll, { passive: true });
 
-function worksheetJumpNav(form) {
-  requestAnimationFrame(refreshSectionNavigation);
+function worksheetJumpNav(form, activeSection = "overview") {
+  const link = (id, label) => `<a href="#${id}"${activeSection === id ? ' aria-current="location"' : ""}>${label}</a>`;
   return `
     <nav class="profile-jump-nav worksheet-jump-nav" aria-label="Worksheet sections">
       <span>Jump to section</span>
-      <a href="#overview">Paycheck overview</a>
-      ${form.data.housingPaymentType === "mortgage" ? `<a href="#mortgage">Mortgage</a>` : ""}
-      <a href="#bills">Fixed bills</a>
-      <a href="#cards">Credit cards</a>
-      <a href="#savings">Savings</a>
-      <a href="#debt">Debt</a>
-      <a href="#student-loans">Student loans</a>
-      <a href="#allocations">Rollovers</a>
-      <a href="#spending">Budgeting</a>
-      <a href="#notes">Notes</a>
+      ${link("overview", "Paycheck overview")}
+      ${form.data.housingPaymentType === "mortgage" ? link("mortgage", "Mortgage") : ""}
+      ${link("bills", "Fixed bills")}
+      ${link("cards", "Credit cards")}
+      ${link("savings", "Savings")}
+      ${link("debt", "Debt")}
+      ${link("student-loans", "Student loans")}
+      ${link("allocations", "Rollovers")}
+      ${link("spending", "Budgeting")}
+      ${link("notes", "Notes")}
     </nav>
   `;
 }
@@ -5296,6 +5334,7 @@ function captureWorksheetViewport(formId) {
     sectionId: anchor?.id || "",
     sectionTop: anchor?.getBoundingClientRect().top ?? 0,
     navLeft: nav?.scrollLeft || 0,
+    activeSection: nav?.querySelector('[aria-current="location"]')?.hash.slice(1) || anchor?.id || "overview",
   };
 }
 
@@ -5310,9 +5349,11 @@ function restoreWorksheetViewport(viewport) {
     ? currentTop + anchor.getBoundingClientRect().top - viewport.sectionTop
     : viewport.top;
   // Instant and synchronous: never start a smooth animation that fights the user's swipe.
-  window.scrollTo({ top: Math.max(0, top), left: viewport.left, behavior: "instant" });
+  if (Math.abs(currentTop - Math.max(0, top)) > 1 || Math.abs((scroller?.scrollLeft ?? window.scrollX) - viewport.left) > 1) {
+    window.scrollTo({ top: Math.max(0, top), left: viewport.left, behavior: "instant" });
+  }
   const nav = content.querySelector(".worksheet-jump-nav");
-  if (nav) nav.scrollLeft = viewport.navLeft;
+  if (nav && nav.scrollLeft !== viewport.navLeft) nav.scrollLeft = viewport.navLeft;
 }
 
 function noteWorksheetScroll() {
@@ -5376,7 +5417,7 @@ function renderEditor() {
         ${billSearchMarkup(appState.accounts[form.ownerEmail])}
         <div class="worksheet-calculator-slot">${calculatorPanel(form, readOnly)}</div>
       </div>
-      ${worksheetJumpNav(form)}
+      ${worksheetJumpNav(form, viewport?.activeSection || "overview")}
       <div class="editor-layout" style="margin-top: ${readOnly ? "16px" : "0"}">
         <div class="editor-main">
           ${overviewPanel(form, calc, readOnly)}
@@ -5405,7 +5446,9 @@ function renderEditor() {
     actions,
   });
   observeCalculatorSize(app.querySelector("[data-draggable-calculator]"));
+  updateSectionNavigationLayout();
   restoreWorksheetViewport(viewport);
+  syncSectionNavigation();
 }
 
 function overviewPanel(form, calc, readOnly) {
@@ -9079,11 +9122,15 @@ async function refreshPortalFromBackend() {
       if (mediaBecameAvailable) render();
       return;
     }
+    const unchangedWorksheet = activeView === "editor" && activeFormId &&
+      app.querySelector(".worksheet-content")?.dataset.worksheetId === activeFormId &&
+      activeWorksheetContentSignature(appState, activeFormId, currentEmail) ===
+        activeWorksheetContentSignature(refreshedState, activeFormId, currentEmail);
     appState = refreshedState;
     portalDataReady = true;
     removePortalRetryBanner();
     localStorage.removeItem(STORAGE_KEY);
-    render();
+    if (!unchangedWorksheet || mediaBecameAvailable) render();
   } catch (error) {
     console.warn("Could not refresh live portal data", error);
     if (error?.code === "FIT_ACCOUNT_DELETED") {
