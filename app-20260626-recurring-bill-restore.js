@@ -1253,7 +1253,8 @@ function syncWorksheetBillsWithProfile(existingBills = [], profileBills = [], sc
       return;
     }
     synced.push(profileBill);
-    emptyRows.shift();
+    const placeholderIndex = emptyRows.findIndex((row) => !row.worksheetRowAdded);
+    if (placeholderIndex !== -1) emptyRows.splice(placeholderIndex, 1);
     if (profileBill.profileBillId) usedProfileIds.add(profileBill.profileBillId);
     usedNames.add(nameKey);
   });
@@ -5649,21 +5650,38 @@ function billsPanel(form, calc, readOnly, isCoachReview) {
   `;
 }
 
+// Automatic padding is an internal data detail, not a visible worksheet entry.
+function visibleWorksheetBillRows(rows, editable) {
+  return rows.map((row, index) => ({ row, index })).filter(({ row }) =>
+    Boolean(String(row.name || "").trim() || row.profileBillId || row.dueDate ||
+      currencyValue(row.amount) || currencyValue(row.paidBefore) ||
+      row.memberSuggestion || row.coachDecision || row.paymentCardId ||
+      (editable && row.worksheetRowAdded)));
+}
+
 function billGroup(form, key, label, readOnly, isCoachReview) {
   const rows = form.data.bills[key];
+  const editable = !readOnly && form.status !== "approved";
+  const visibleRows = visibleWorksheetBillRows(rows, editable);
+  const addButton = editable ? `<button class="icon-btn" type="button" title="Add ${label} bill" aria-label="Add ${label} bill" data-add-row="bills.${key}">＋</button>` : "";
+  if (!visibleRows.length) return `
+    <section class="subpanel empty-bill-group">
+      <div class="subpanel-heading"><h4>${label}</h4>${addButton}</div>
+    </section>
+  `;
   const funding = billFundingTotals(rows);
   const canSuggest = !readOnly && !isCoachReview && form.status !== "approved";
   return `
     <section class="subpanel">
       <div class="subpanel-heading">
         <h4>${label}</h4>
-        ${readOnly ? "" : `<button class="icon-btn" type="button" title="Add ${label} bill" aria-label="Add ${label} bill" data-add-row="bills.${key}">＋</button>`}
+        ${addButton}
       </div>
       <div class="data-table-wrap">
         <table class="data-table compact bills-table ${isCoachReview ? "coach-review" : ""}">
           <thead><tr><th style="width:${isCoachReview ? "30%" : "42%"}">Bill</th><th style="width:${isCoachReview ? "22%" : "26%"}">Due date</th><th style="width:${isCoachReview ? "18%" : "22%"}">Planned payment</th>${isCoachReview ? `<th style="width:22%">Coach plan</th>` : ""}<th style="width:${isCoachReview ? "8%" : "10%"}"></th></tr></thead>
           <tbody>
-            ${rows.map((row, index) => `
+            ${visibleRows.map(({ row, index }) => `
               <tr data-worksheet-bill="${escapeHtml(row.profileBillId || "")}" tabindex="-1">
                 <td data-mobile-label="Bill">
                   <div class="bill-selector-wrap"><input class="table-input" data-bill-suggestion="${key}.${index}" data-path="bills.${key}.${index}.name" value="${escapeHtml(row.name)}" placeholder="Choose or enter bill" ${readOnly ? "disabled" : ""}>${readOnly ? "" : `<button class="bill-selector-button" type="button" data-open-bill-selector aria-label="Choose a saved bill" title="Choose a saved bill">⌄</button>`}</div>
@@ -8402,7 +8420,10 @@ document.addEventListener("click", async (event) => {
     const form = appState.forms[activeFormId];
     const path = addButton.dataset.addRow;
     const target = getAtPath(form.data, path);
-    if (path.startsWith("bills.")) target.unshift(blankBill());
+    if (path.startsWith("bills.")) {
+      if (form.status === "approved") return;
+      target.unshift({ ...blankBill(), worksheetRowAdded: true });
+    }
     if (path === "creditCards") target.unshift(blankCreditCard());
     if (path === "variableSpending") target.unshift(blankVariable());
     if (path === "debts") target.unshift(blankDebt());
