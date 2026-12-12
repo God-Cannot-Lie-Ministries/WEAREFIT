@@ -15,6 +15,7 @@ const WORKSHEET_BILL_LOOKAHEAD_DAYS = 15;
 let appState = loadState();
 let activeView = "dashboard";
 let activeFormId = null;
+let lastWorksheetScrollAt = 0;
 let loginRole = "user";
 let loginMode = "signin";
 let pendingVerificationEmail = null;
@@ -5250,6 +5251,12 @@ function refreshSectionNavigation() {
 
 window.addEventListener("resize", refreshSectionNavigation);
 window.addEventListener("scroll", scheduleSectionNavigationSync, { passive: true, capture: true });
+// Only document scrolling (not the horizontally scrolling section links) pauses refresh.
+window.addEventListener("scroll", (event) => {
+  if (event.target === document || event.target === window || event.target === document.scrollingElement) noteWorksheetScroll();
+}, { passive: true });
+window.addEventListener("touchmove", noteWorksheetScroll, { passive: true });
+window.addEventListener("wheel", noteWorksheetScroll, { passive: true });
 
 function worksheetJumpNav(form) {
   requestAnimationFrame(refreshSectionNavigation);
@@ -5268,6 +5275,52 @@ function worksheetJumpNav(form) {
       <a href="#notes">Notes</a>
     </nav>
   `;
+}
+
+// Keep the same worksheet viewport when a save, calculation, or live sync rebuilds its DOM.
+function captureWorksheetViewport(formId) {
+  const content = app.querySelector(".worksheet-content");
+  if (!content || content.dataset.worksheetId !== formId) return null;
+  const nav = content.querySelector(".worksheet-jump-nav");
+  const edge = Math.max(0, nav?.getBoundingClientRect().bottom || 0);
+  const panels = [...content.querySelectorAll(".editor-main > section[id]")];
+  const anchor = panels.find((panel) => {
+    const rect = panel.getBoundingClientRect();
+    return rect.top <= edge && rect.bottom > edge;
+  });
+  const scroller = document.scrollingElement;
+  return {
+    formId,
+    top: scroller?.scrollTop ?? window.scrollY,
+    left: scroller?.scrollLeft ?? window.scrollX,
+    sectionId: anchor?.id || "",
+    sectionTop: anchor?.getBoundingClientRect().top ?? 0,
+    navLeft: nav?.scrollLeft || 0,
+  };
+}
+
+function restoreWorksheetViewport(viewport) {
+  if (!viewport || activeView !== "editor" || activeFormId !== viewport.formId) return;
+  const content = app.querySelector(".worksheet-content");
+  if (!content || content.dataset.worksheetId !== viewport.formId) return;
+  const scroller = document.scrollingElement;
+  const currentTop = scroller?.scrollTop ?? window.scrollY;
+  const anchor = viewport.sectionId && document.getElementById(viewport.sectionId);
+  const top = anchor && content.contains(anchor)
+    ? currentTop + anchor.getBoundingClientRect().top - viewport.sectionTop
+    : viewport.top;
+  // Instant and synchronous: never start a smooth animation that fights the user's swipe.
+  window.scrollTo({ top: Math.max(0, top), left: viewport.left, behavior: "instant" });
+  const nav = content.querySelector(".worksheet-jump-nav");
+  if (nav) nav.scrollLeft = viewport.navLeft;
+}
+
+function noteWorksheetScroll() {
+  if (activeView === "editor" && activeFormId) lastWorksheetScrollAt = Date.now();
+}
+
+function worksheetScrollInProgress(now = Date.now()) {
+  return activeView === "editor" && Boolean(activeFormId) && now - lastWorksheetScrollAt < 500;
 }
 
 function renderEditor() {
@@ -5311,8 +5364,9 @@ function renderEditor() {
       <button class="btn btn-primary" type="button" data-view="dashboard">Done</button>
     `;
 
+  const viewport = captureWorksheetViewport(form.id);
   const content = `
-    <div class="content worksheet-content">
+    <div class="content worksheet-content" data-worksheet-id="${escapeHtml(form.id)}">
       ${
         readOnly || isCoachReview
           ? `<div class="readonly-banner"><strong>${isCoachReview ? "Coach review" : "Finalized worksheet"}</strong><span>${isCoachReview ? "Choose bill timing, then complete the session with coach notes and action steps." : "Payments and balances have been recorded."}</span></div>`
@@ -5351,6 +5405,7 @@ function renderEditor() {
     actions,
   });
   observeCalculatorSize(app.querySelector("[data-draggable-calculator]"));
+  restoreWorksheetViewport(viewport);
 }
 
 function overviewPanel(form, calc, readOnly) {
@@ -8991,12 +9046,22 @@ async function refreshPortalFromBackend() {
     portalRefreshQueued = true;
     return;
   }
+  if (worksheetScrollInProgress()) {
+    schedulePortalRefresh(550);
+    return;
+  }
   if (portalRefreshBlocked()) return;
   portalRefreshInProgress = true;
   lastPortalRefreshAt = Date.now();
   try {
     const hydrated = await productionBackend.hydrate({ requireSession: true });
     if (!hydrated) return;
+    // A swipe or edit can begin while the network request is in flight.
+    if (worksheetScrollInProgress()) {
+      schedulePortalRefresh(550);
+      return;
+    }
+    if (portalRefreshBlocked()) return;
     const currentEmail = appState.sessionEmail;
     const refreshedState = normalizeStateModels(hydrated);
     refreshedState.sessionEmail = currentEmail;
