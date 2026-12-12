@@ -965,8 +965,20 @@ function paymentPeriodSummary(bill, dueDate, amount = bill.amount) {
 function advancePaidRecurringBill(bill, currentAmount = bill.amount || bill.paymentAmount || bill.monthlyAmount) {
   if (!fixedPaymentSchedule(bill)) return;
   let dueDate = bill.nextDueDate || bill.paidDueDate;
+  // A finalized worksheet may have a corrected due date. Use the paid
+  // installment, not an older profile date or today's payment date.
+  if (bill.category && bill.paidDueDate && (!dueDate || bill.paidDueDate > dueDate)) dueDate = bill.paidDueDate;
   // The current installment can differ from the standard monthly amount.
   while (dueDate && recurringBillIsPaidForDueDate(bill, dueDate, currentAmount)) {
+    if (bill.category) {
+      const paidDate = new Date(`${dueDate}T12:00:00`);
+      if (Number.isNaN(paidDate.getTime())) break;
+      const lastDay = new Date(paidDate.getFullYear(), paidDate.getMonth() + 1, 0).getDate();
+      const scheduledDay = bill.dueDay === "last" ? lastDay : Math.min(Number(bill.dueDay), lastDay);
+      // Preserve a 29th/30th/31st or last-day schedule through shorter months.
+      // If the actual paid worksheet date was corrected, follow that day.
+      if (paidDate.getDate() !== scheduledDay) bill.dueDay = String(paidDate.getDate());
+    }
     const nextDueDate = nextPaymentPeriod(dueDate, bill.dueDay);
     if (!nextDueDate || nextDueDate <= dueDate) break;
     if (!bill.paidDueDate || bill.paidDueDate < dueDate) bill.paidDueDate = dueDate;
